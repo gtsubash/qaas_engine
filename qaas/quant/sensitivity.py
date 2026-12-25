@@ -323,10 +323,6 @@ def _augment_model_with_outputs(
         for out_name in node.output:
             if not out_name or out_name in seen_candidates:
                 continue
-            if out_name in existing_outputs:
-                candidate_outputs.append(out_name)
-                seen_candidates.add(out_name)
-                continue
             elem_type = known_types.get(out_name)
             if elem_type not in NUMERIC_TENSOR_TYPES:
                 augmentation_skipped.append(out_name)
@@ -355,17 +351,23 @@ def _build_node_output_map(model: onnx.ModelProto) -> dict[str, str]:
     return mapping
 
 
-def _build_dq_to_producer_map(quant_model_path: str | Path) -> dict[str, str]:
-    """Maps DequantizeLinear outputs back to the FP32-equivalent tensor/node key."""
-    model = onnx.load(str(quant_model_path))
-    return _analyze_quant_qdq(model)["dq_to_orig"]
-
-
-def _cosine_similarity(a: np.ndarray, b: np.ndarray) -> float:
+def _pair_drift_metrics(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
+    """Computes (cosine_drift, mse) in a single float64 pass with zero-norm guards."""
     va = a.reshape(-1).astype(np.float64)
     vb = b.reshape(-1).astype(np.float64)
-    denom = (np.linalg.norm(va) * np.linalg.norm(vb)) + 1e-12
-    return float(np.dot(va, vb) / denom)
+    diff = va - vb
+    mse = float(np.mean(diff * diff))
+    norm_a = float(np.linalg.norm(va))
+    norm_b = float(np.linalg.norm(vb))
+    if norm_a == 0.0 and norm_b == 0.0:
+        cos = 1.0
+    elif norm_a == 0.0 or norm_b == 0.0:
+        cos = 0.0
+    else:
+        cos = float(np.dot(va, vb) / (norm_a * norm_b))
+        cos = min(1.0, max(-1.0, cos))
+    drift = 0.0 if (1.0 - cos) == 0.0 else float(1.0 - cos)
+    return drift, mse
 
 
 def _is_fused_or_missing(
@@ -565,12 +567,14 @@ def _match_tensors(
             "unmapped_fp32_count": len(unmapped_fp32),
             "unmapped_quant_count": len(unmapped_quant),
             "skipped_pair_count": 0,
+            "partial_batch_issue_count": 0,
             "positional_fallback_used": positional_fallback_used,
             "positional_fallback_blocked": positional_fallback_blocked,
         },
         "unmapped_fp32_tensors": unmapped_fp32,
         "unmapped_quant_tensors": unmapped_quant,
         "skipped_pairs": [],
+        "partial_batch_issues": [],
         "ignored_tensors": {
             "weight_dq": weight_dq,
             "graph_input_dq": graph_input_dq,
@@ -587,8 +591,12 @@ def analyze_layer_sensitivity(
     quant_model_path: str | Path,
     batches: list[dict[str, np.ndarray]],
     work_dir: str | Path,
+    *,
+    max_probe_batches: int = 8,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Scores per-tensor drift and returns `(ranked_rows, diagnostics)` with node mappings."""
+    if max_probe_batches < 1:
+        raise ValueError(f"max_probe_batches must be >= 1, got {max_probe_batches}")
     fp32_path = Path(fp32_model_path)
     quant_path = Path(quant_model_path)
 
@@ -666,10 +674,11 @@ def analyze_layer_sensitivity(
         accum: dict[tuple[str, str, str], list[tuple[float, float]]] = {
             pair: [] for pair in pairs_spec
         }
-        skipped_reasons: dict[tuple[str, str, str], str] = {}
-        probe_batches = batches[: min(len(batches), 8)]
+        pair_issues: dict[tuple[str, str, str], list[tuple[int, str]]] = defaultdict(list)
+        probe_batches = batches[: min(len(batches), max_probe_batches)]
+        total_probe_batches = len(probe_batches)
 
-        for feed in probe_batches:
+        for batch_idx, feed in enumerate(probe_batches):
             fp32_feed = {k: v for k, v in feed.items() if k in fp32_input_names}
             quant_feed = {k: v for k, v in feed.items() if k in quant_input_names}
             fp32_vals = dict(zip(needed_fp32, fp32_sess.run(needed_fp32, fp32_feed)))
@@ -679,56 +688,156 @@ def analyze_layer_sensitivity(
                 a = fp32_vals[f_name]
                 b = quant_vals[q_name]
                 if a.shape != b.shape:
-                    skipped_reasons.setdefault(pair, "shape_mismatch")
+                    pair_issues[pair].append((batch_idx, "shape_mismatch"))
                     continue
                 if not (
                     np.issubdtype(a.dtype, np.number) and np.issubdtype(b.dtype, np.number)
                 ):
-                    skipped_reasons.setdefault(pair, "dtype_mismatch")
+                    pair_issues[pair].append((batch_idx, "dtype_mismatch"))
                     continue
-                cos = _cosine_similarity(a, b)
-                diff = a.astype(np.float64) - b.astype(np.float64)
-                mse = float(np.mean(diff * diff))
-                if not (np.isfinite(cos) and np.isfinite(mse)):
-                    skipped_reasons.setdefault(pair, "non_finite")
+                drift, mse = _pair_drift_metrics(a, b)
+                if not (np.isfinite(drift) and np.isfinite(mse)):
+                    pair_issues[pair].append((batch_idx, "non_finite"))
                     continue
-                accum[pair].append((1.0 - cos, mse))
+                accum[pair].append((drift, mse))
 
-        ranked: list[dict[str, Any]] = []
+        raw_ranked: list[tuple[float, float, dict[str, Any]]] = []
         skipped_pairs: list[dict[str, Any]] = []
+        partial_batch_issues: list[dict[str, Any]] = []
         for pair, samples in accum.items():
             f_name, q_name, match_source = pair
+            issues = pair_issues.get(pair, [])
+            first_reason = issues[0][1] if issues else "no_samples"
             if not samples:
                 skipped_pairs.append(
                     {
                         "tensor": f_name,
                         "quant_tensor": q_name,
                         "match_source": match_source,
-                        "reason": skipped_reasons.get(pair, "no_samples"),
+                        "reason": first_reason,
                     }
                 )
                 continue
-            ranked.append(
-                {
-                    "tensor": f_name,
-                    "cosine_drift": round(float(np.mean([s[0] for s in samples])), 6),
-                    "mse": round(float(np.mean([s[1] for s in samples])), 6),
-                    "quant_tensor": q_name,
-                    "match_source": match_source,
-                    "producer_node": fp32_topo["producers"].get(f_name),
-                    "consumer_nodes": fp32_topo["consumers"].get(f_name, []),
-                    "quant_producer_node": quant_topo["producers"].get(q_name),
-                    "quant_consumer_nodes": quant_topo["consumers"].get(q_name, []),
-                }
-            )
+            if issues:
+                batch_indices = [idx for idx, _ in issues]
+                partial_batch_issues.append(
+                    {
+                        "tensor": f_name,
+                        "quant_tensor": q_name,
+                        "match_source": match_source,
+                        "reason": first_reason,
+                        "batch_indices": batch_indices,
+                        "valid_batch_count": len(samples),
+                        "total_batch_count": total_probe_batches,
+                    }
+                )
+                logger.warning(
+                    "Partial batch failure for %s -> %s (%s on batches %s; scored %d/%d).",
+                    f_name,
+                    q_name,
+                    first_reason,
+                    batch_indices,
+                    len(samples),
+                    total_probe_batches,
+                )
+            mean_drift = float(np.mean([s[0] for s in samples]))
+            mean_mse = float(np.mean([s[1] for s in samples]))
+            if mean_drift == 0.0:
+                mean_drift = 0.0
+            if mean_mse == 0.0:
+                mean_mse = 0.0
+            row = {
+                "tensor": f_name,
+                "cosine_drift": round(mean_drift, 6),
+                "mse": round(mean_mse, 6),
+                "quant_tensor": q_name,
+                "match_source": match_source,
+                "producer_node": fp32_topo["producers"].get(f_name),
+                "consumer_nodes": fp32_topo["consumers"].get(f_name, []),
+                "quant_producer_node": quant_topo["producers"].get(q_name),
+                "quant_consumer_nodes": quant_topo["consumers"].get(q_name, []),
+            }
+            if row["cosine_drift"] == 0.0:
+                row["cosine_drift"] = 0.0
+            raw_ranked.append((mean_drift, mean_mse, row))
 
-        ranked.sort(key=lambda row: (row["cosine_drift"], row["mse"]), reverse=True)
+        raw_ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        ranked = [item[2] for item in raw_ranked]
         diagnostics["skipped_pairs"] = skipped_pairs
+        diagnostics["partial_batch_issues"] = partial_batch_issues
         diagnostics["summary"]["scored_tensors"] = len(ranked)
         diagnostics["summary"]["skipped_pair_count"] = len(skipped_pairs)
+        diagnostics["summary"]["partial_batch_issue_count"] = len(partial_batch_issues)
         return ranked, diagnostics
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def compute_output_drift(
+    fp32_model_path: str | Path,
+    quant_model_path: str | Path,
+    batches: list[dict[str, np.ndarray]],
+    *,
+    max_probe_batches: int = 8,
+) -> dict[str, Any]:
+    """Computes drift on graph outputs only without augmenting intermediate tensors."""
+    if max_probe_batches < 1:
+        raise ValueError(f"max_probe_batches must be >= 1, got {max_probe_batches}")
+    if not batches:
+        return {"outputs": {}, "probe_batches": 0, "skipped": []}
+
+    sess_opts = ort.SessionOptions()
+    sess_opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_DISABLE_ALL
+    fp32_sess = ort.InferenceSession(
+        str(fp32_model_path), sess_options=sess_opts, providers=["CPUExecutionProvider"]
+    )
+    quant_sess = ort.InferenceSession(
+        str(quant_model_path), sess_options=sess_opts, providers=["CPUExecutionProvider"]
+    )
+    fp32_outs = [o.name for o in fp32_sess.get_outputs()]
+    quant_outs_set = {o.name for o in quant_sess.get_outputs()}
+    shared = [name for name in fp32_outs if name in quant_outs_set]
+    if not shared:
+        return {"outputs": {}, "probe_batches": 0, "skipped": ["no_shared_output_names"]}
+
+    fp32_in_names = {i.name for i in fp32_sess.get_inputs()}
+    quant_in_names = {i.name for i in quant_sess.get_inputs()}
+    probe_batches = batches[: min(len(batches), max_probe_batches)]
+
+    accum: dict[str, list[tuple[float, float]]] = {name: [] for name in shared}
+    skipped: list[dict[str, Any]] = []
+    for batch_idx, feed in enumerate(probe_batches):
+        fp32_feed = {k: v for k, v in feed.items() if k in fp32_in_names}
+        quant_feed = {k: v for k, v in feed.items() if k in quant_in_names}
+        fp32_vals = dict(zip(shared, fp32_sess.run(shared, fp32_feed)))
+        quant_vals = dict(zip(shared, quant_sess.run(shared, quant_feed)))
+        for name in shared:
+            a, b = fp32_vals[name], quant_vals[name]
+            if a.shape != b.shape:
+                skipped.append({"output": name, "batch_idx": batch_idx, "reason": "shape_mismatch"})
+                continue
+            if not (np.issubdtype(a.dtype, np.number) and np.issubdtype(b.dtype, np.number)):
+                skipped.append({"output": name, "batch_idx": batch_idx, "reason": "dtype_mismatch"})
+                continue
+            drift, mse = _pair_drift_metrics(a, b)
+            if not (np.isfinite(drift) and np.isfinite(mse)):
+                skipped.append({"output": name, "batch_idx": batch_idx, "reason": "non_finite"})
+                continue
+            accum[name].append((drift, mse))
+
+    outputs: dict[str, dict[str, float]] = {}
+    for name, samples in accum.items():
+        if not samples:
+            continue
+        outputs[name] = {
+            "cosine_drift": round(float(np.mean([s[0] for s in samples])), 6),
+            "mse": round(float(np.mean([s[1] for s in samples])), 6),
+        }
+    return {
+        "outputs": outputs,
+        "probe_batches": len(probe_batches),
+        "skipped": skipped,
+    }
 
 
 def score_layer_sensitivity(
@@ -736,9 +845,15 @@ def score_layer_sensitivity(
     quant_model_path: str | Path,
     batches: list[dict[str, np.ndarray]],
     work_dir: str | Path,
+    *,
+    max_probe_batches: int = 8,
 ) -> list[dict[str, Any]]:
     """Computes per-tensor cosine drift and MSE between FP32 and quantized ONNX runs."""
     ranked, _ = analyze_layer_sensitivity(
-        fp32_model_path, quant_model_path, batches, work_dir
+        fp32_model_path,
+        quant_model_path,
+        batches,
+        work_dir,
+        max_probe_batches=max_probe_batches,
     )
     return ranked

@@ -88,8 +88,8 @@ def _make_guard_models(fp32_path: Path, quant_path: Path) -> None:
         helper.make_node("Identity", ["images"], ["bad_dtype"], name="n_dtype"),
         helper.make_node("Identity", ["images"], ["bad_nan"], name="n_nan"),
     ]
-    fp32_model = helper.make_model(
-        helper.make_graph(fp32_nodes, "guard_fp32", [x], [y1, y2, y3, y4], initializer=[zero, nan_const]),
+    fp32_model = onnx.helper.make_model(
+        helper.make_graph(fp32_nodes, "guard_fp32", [x], [y1, y2, y3, y4]),
         opset_imports=[helper.make_opsetid("", 13)],
     )
     fp32_model.ir_version = 8
@@ -316,6 +316,192 @@ class TestSensitivityMapping(unittest.TestCase):
         self.assertEqual(topo["multi_output_nodes"], 10)
         self.assertEqual(topo["producers"]["output0"], "/model.23/Concat_3")
         self.assertEqual(topo["consumers"]["output0"], [])
+
+    def test_all_zero_tensors_have_zero_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fp32_p = Path(tmp) / "zero_fp32.onnx"
+            quant_p = Path(tmp) / "zero_quant.onnx"
+            x = helper.make_tensor_value_info("images", TensorProto.FLOAT, [1, 4])
+            y = helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 4])
+            graph = helper.make_graph(
+                [helper.make_node("Relu", ["images"], ["out"], name="relu0")],
+                "zero_graph",
+                [x],
+                [y],
+            )
+            model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+            model.ir_version = 8
+            onnx.save(model, str(fp32_p))
+            onnx.save(model, str(quant_p))
+
+            batch = {"images": np.zeros((1, 4), dtype=np.float32)}
+            rows, diag = analyze_layer_sensitivity(fp32_p, quant_p, [batch], tmp)
+            self.assertEqual(len(rows), 1)
+            self.assertEqual(rows[0]["cosine_drift"], 0.0)
+            self.assertEqual(rows[0]["mse"], 0.0)
+            self.assertEqual(diag["summary"]["partial_batch_issue_count"], 0)
+
+    def test_unrounded_sort_preserves_sub_1e6_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fp32_p = Path(tmp) / "sort_fp32.onnx"
+            quant_p = Path(tmp) / "sort_quant.onnx"
+            x = helper.make_tensor_value_info("images", TensorProto.FLOAT, [1, 4])
+            y_small = helper.make_tensor_value_info("small", TensorProto.FLOAT, [1, 4])
+            y_big = helper.make_tensor_value_info("big", TensorProto.FLOAT, [1, 4])
+            fp32_g = helper.make_graph(
+                [
+                    helper.make_node("Identity", ["images"], ["small"], name="id_small"),
+                    helper.make_node("Identity", ["images"], ["big"], name="id_big"),
+                ],
+                "sort_fp32",
+                [x],
+                [y_small, y_big],
+            )
+            m_fp32 = helper.make_model(fp32_g, opset_imports=[helper.make_opsetid("", 13)])
+            m_fp32.ir_version = 8
+            onnx.save(m_fp32, str(fp32_p))
+
+            eps_small = numpy_helper.from_array(
+                np.array([[1e-4, 0.0, 0.0, 0.0]], dtype=np.float32), "eps_small"
+            )
+            eps_big = numpy_helper.from_array(
+                np.array([[3e-4, 0.0, 0.0, 0.0]], dtype=np.float32), "eps_big"
+            )
+            q_g = helper.make_graph(
+                [
+                    helper.make_node("Add", ["images", "eps_small"], ["small"], name="add_small"),
+                    helper.make_node("Add", ["images", "eps_big"], ["big"], name="add_big"),
+                ],
+                "sort_quant",
+                [x],
+                [y_small, y_big],
+                initializer=[eps_small, eps_big],
+            )
+            m_q = helper.make_model(q_g, opset_imports=[helper.make_opsetid("", 13)])
+            m_q.ir_version = 8
+            onnx.save(m_q, str(quant_p))
+
+            batch = {"images": np.array([[1.0, 2.0, 3.0, 4.0]], dtype=np.float32)}
+            rows, _ = analyze_layer_sensitivity(fp32_p, quant_p, [batch], tmp)
+            # Both round to ~0.0 at 6 decimals, yet "big" must still rank ahead of "small".
+            self.assertEqual([r["tensor"] for r in rows], ["big", "small"])
+
+    def test_partial_batch_non_finite_reported_in_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fp32_p = Path(tmp) / "pb_fp32.onnx"
+            quant_p = Path(tmp) / "pb_quant.onnx"
+            x = helper.make_tensor_value_info("images", TensorProto.FLOAT, [1, 4])
+            y = helper.make_tensor_value_info("out", TensorProto.FLOAT, [1, 4])
+            g = helper.make_graph(
+                [helper.make_node("Identity", ["images"], ["out"], name="id0")],
+                "pb",
+                [x],
+                [y],
+            )
+            m = helper.make_model(g, opset_imports=[helper.make_opsetid("", 13)])
+            m.ir_version = 8
+            onnx.save(m, str(fp32_p))
+            onnx.save(m, str(quant_p))
+
+            batches = [
+                {"images": np.array([[1.0, 2.0, 3.0, 4.0]], dtype=np.float32)},
+                {"images": np.array([[1.0, np.nan, 3.0, 4.0]], dtype=np.float32)},
+            ]
+            with self.assertLogs("qaas.quant.sensitivity", level="WARNING"):
+                rows, diag = analyze_layer_sensitivity(fp32_p, quant_p, batches, tmp)
+            self.assertEqual([r["tensor"] for r in rows], ["out"])
+            self.assertEqual(diag["summary"]["partial_batch_issue_count"], 1)
+            self.assertEqual(len(diag["partial_batch_issues"]), 1)
+            issue = diag["partial_batch_issues"][0]
+            self.assertEqual(issue["reason"], "non_finite")
+            self.assertEqual(issue["batch_indices"], [1])
+            self.assertEqual(issue["valid_batch_count"], 1)
+            self.assertEqual(issue["total_batch_count"], 2)
+
+    def test_duplicate_target_recorded_in_unmapped_quant(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            fp32_p = Path(tmp) / "dup_fp32.onnx"
+            quant_p = Path(tmp) / "dup_quant.onnx"
+            x = helper.make_tensor_value_info("images", TensorProto.FLOAT, [1, 4])
+            y1 = helper.make_tensor_value_info("y1", TensorProto.FLOAT, [1, 4])
+            y2 = helper.make_tensor_value_info("y2", TensorProto.FLOAT, [1, 4])
+            fp32_g = helper.make_graph(
+                [
+                    helper.make_node("Relu", ["images"], ["act"], name="relu0"),
+                    helper.make_node("Identity", ["act"], ["y1"], name="id1"),
+                    helper.make_node("Identity", ["act"], ["y2"], name="id2"),
+                ],
+                "dup_fp32",
+                [x],
+                [y1, y2],
+            )
+            m_fp32 = helper.make_model(fp32_g, opset_imports=[helper.make_opsetid("", 13)])
+            m_fp32.ir_version = 8
+            onnx.save(m_fp32, str(fp32_p))
+
+            scale = numpy_helper.from_array(np.array(0.1, dtype=np.float32), "s")
+            zp = numpy_helper.from_array(np.array(0, dtype=np.uint8), "zp")
+            q_g = helper.make_graph(
+                [
+                    helper.make_node("Relu", ["images"], ["act"], name="relu0"),
+                    helper.make_node("QuantizeLinear", ["act", "s", "zp"], ["act_q"], name="q0"),
+                    helper.make_node("DequantizeLinear", ["act_q", "s", "zp"], ["act_dq1"], name="dq1"),
+                    helper.make_node("DequantizeLinear", ["act_q", "s", "zp"], ["act_dq2"], name="dq2"),
+                    helper.make_node("Identity", ["act_dq1"], ["y1"], name="id1"),
+                    helper.make_node("Identity", ["act_dq2"], ["y2"], name="id2"),
+                ],
+                "dup_quant",
+                [x],
+                [y1, y2],
+                initializer=[scale, zp],
+            )
+            m_q = helper.make_model(q_g, opset_imports=[helper.make_opsetid("", 13)])
+            m_q.ir_version = 8
+            onnx.save(m_q, str(quant_p))
+
+            batch = {"images": np.array([[0.1, 0.2, 0.3, 0.4]], dtype=np.float32)}
+            rows, diag = analyze_layer_sensitivity(fp32_p, quant_p, [batch], tmp)
+            by_tensor = {r["tensor"]: r for r in rows}
+            self.assertIn("act", by_tensor)
+            self.assertEqual(by_tensor["act"]["match_source"], "dq_trace")
+            unmapped_q = {u["tensor"]: u["reason"] for u in diag["unmapped_quant_tensors"]}
+            self.assertEqual(unmapped_q.get("act_dq2"), "duplicate_target")
+
+    def test_policy_top_k_zero_and_fused_producer_strategy(self) -> None:
+        rows = [
+            {
+                "tensor": "r1",
+                "cosine_drift": 0.3,
+                "mse": 0.1,
+                "producer_node": "relu_stem",
+                "quant_producer_node": "conv_stem",
+            }
+        ]
+        p_zero = build_mixed_precision_policy(MODELS_DIR / "chain_conv.onnx", rows, top_k_exclude=0)
+        self.assertEqual(p_zero["excluded_nodes"], [])
+        self.assertEqual(p_zero["top_sensitive_tensors"], [])
+
+        p_quant = build_mixed_precision_policy(
+            MODELS_DIR / "chain_conv.onnx", rows, top_k_exclude=1, prefer_quant_producer=True
+        )
+        self.assertEqual(p_quant["excluded_nodes"], ["conv_stem"])
+        self.assertEqual(p_quant["exclusion_strategy"], "quant_producer")
+
+        p_fp32 = build_mixed_precision_policy(
+            MODELS_DIR / "chain_conv.onnx", rows, top_k_exclude=1, prefer_quant_producer=False
+        )
+        self.assertEqual(p_fp32["excluded_nodes"], ["relu_stem"])
+        self.assertEqual(p_fp32["exclusion_strategy"], "fp32_producer")
+
+        p_filtered = build_mixed_precision_policy(
+            MODELS_DIR / "chain_conv.onnx",
+            rows,
+            top_k_exclude=5,
+            prefer_quant_producer=False,
+            exclude_op_types={"Conv"},
+        )
+        self.assertEqual(p_filtered["excluded_nodes"], [])
+        self.assertEqual(p_filtered["excluded_op_filter"], ["Conv"])
 
 
 if __name__ == "__main__":

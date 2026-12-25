@@ -13,10 +13,28 @@ class BenchmarkResult:
     artifact_mb: float
     artifact_path: str
     notes: str = ""
+    min_ms: float | None = None
+    mean_ms: float | None = None
+    std_ms: float | None = None
+    p95_ms: float | None = None
+    iqr_ms: float | None = None
+    runs: int = 0
+    warmup: int = 0
+    ort_version: str = ""
+    cpu_count: int = 0
+    intra_op_threads: int | None = None
+    inter_op_threads: int | None = None
 
 
 class TargetBackend(Protocol):
     name: str
 
-    def benchmark(self, model_path: str, runs: int = 30, warmup: int = 5) -> BenchmarkResult: ...
+    def benchmark(
+        self,
+        model_path: str,
+        runs: int = 100,
+        warmup: int = 15,
+        *,
+        precision_mode: str = "FP32",
+    ) -> BenchmarkResult: ...
 
