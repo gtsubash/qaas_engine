@@ -13,4 +13,6 @@ runs/
 calib_imgs/
 *.onnx
 !models/chain_conv.onnx
+!models/yolov8n.onnx
+!models/yolo11n.onnx
 _sensitivity_tmp/

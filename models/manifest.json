@@ -1,0 +1,108 @@
+{
+  "manifest_version": "1.0",
+  "models": [
+    {
+      "file": "models/chain_conv.onnx",
+      "sha256": "4a21b9e303ab1faea83e938e2054207b36301f125b8c5705e8faa580777a5336",
+      "size_mb": 0.011,
+      "ir_version": 14,
+      "opset": 17,
+      "inputs": [
+        {
+          "name": "images",
+          "shape": [
+            1,
+            3,
+            64,
+            64
+          ]
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output",
+          "shape": [
+            1,
+            16,
+            64,
+            64
+          ]
+        }
+      ],
+      "num_nodes": 3,
+      "num_initializers": 2,
+      "matmul_ops": 0,
+      "softmax_ops": 0,
+      "resize_ops": 0,
+      "notes": "Synthetic 3-node Conv+Relu+Conv chain used in unit tests and fusion regression checks."
+    },
+    {
+      "file": "models/yolov8n.onnx",
+      "sha256": "1510674e73b48e9dd349cde3092e0586ff24f560db020b2823e09d8933ce03d3",
+      "size_mb": 12.23,
+      "ir_version": 8,
+      "opset": 17,
+      "inputs": [
+        {
+          "name": "images",
+          "shape": [
+            1,
+            3,
+            640,
+            640
+          ]
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output0",
+          "shape": [
+            1,
+            84,
+            8400
+          ]
+        }
+      ],
+      "num_nodes": 263,
+      "num_initializers": 127,
+      "matmul_ops": 0,
+      "softmax_ops": 1,
+      "resize_ops": 2,
+      "notes": "Multi-hardware FP32 primary reference (pure CNN, no attention MatMul, raw head without NMS; exported simplify=False, opset 17)."
+    },
+    {
+      "file": "models/yolo11n.onnx",
+      "sha256": "eb7fd283ff5835d2eb6ba809874d520e4db4f882969ed9341299ac670c109608",
+      "size_mb": 10.244,
+      "ir_version": 8,
+      "opset": 17,
+      "inputs": [
+        {
+          "name": "images",
+          "shape": [
+            1,
+            3,
+            640,
+            640
+          ]
+        }
+      ],
+      "outputs": [
+        {
+          "name": "output0",
+          "shape": [
+            1,
+            84,
+            8400
+          ]
+        }
+      ],
+      "num_nodes": 320,
+      "num_initializers": 196,
+      "matmul_ops": 2,
+      "softmax_ops": 2,
+      "resize_ops": 2,
+      "notes": "Multi-hardware FP32 secondary reference (C3k2 + C2PSA attention stress test, raw head without NMS; opset 17)."
+    }
+  ]
+}
