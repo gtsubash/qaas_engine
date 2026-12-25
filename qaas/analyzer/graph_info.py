@@ -18,9 +18,14 @@ RISKY_OPS = {
 }
 
 
-def analyze_onnx(model_path: str | Path) -> dict[str, Any]:
+def analyze_onnx(
+    model_path: str | Path,
+    *,
+    model: onnx.ModelProto | None = None,
+) -> dict[str, Any]:
     path = Path(model_path)
-    model = onnx.load(str(path))
+    if model is None:
+        model = onnx.load(str(path))
     onnx.checker.check_model(model)
 
     try:

@@ -163,14 +163,14 @@ All four gaps spotted in the earlier `4c8c2b0` synthetic baseline have since bee
    - `qaas optimize` ran the 4 memory-safe `MinMax` recipes (`per-tensor`/`per-channel` × `head-FP32`) on both `YOLOv8n` (`runs/yolov8n_opt`) and `YOLO11n` (`runs/yolo11n_opt`), recovering `mAP50` from `0.000` to `0.52361` / `0.53316`.
    - `Entropy`/`Percentile` remain opt-in via `--include-histogram-methods` because ORT's `Entropy` calibrator OOM-killed a 3.8 GiB WSL2 VM on 64 × `640×640` images.
 
-### 3.2 Performance, Topology Accounting & Minor Code Gaps
+### 3.2 Performance, Topology Accounting & Minor Code Gaps (All Resolved)
 
-- **Peak RAM & repeated model loads:** `runs/yolo11n` peaked at **1,901,124 KB (~1.81 GB RSS)** and **37.76s** wall clock (4 probe batches, 50 runs). [sensitivity.py](../../qaas/quant/sensitivity.py#L589-L773) still fetches all 331 intermediate outputs in a single `sess.run` call (chunked output fetches would reduce peak RAM on larger models), and `qaas run` calls `onnx.load` multiple times across modules.
-- **`quant_stripped.fan_out_gt1_tensors` over-counts relative to FP32:** `runs/yolo11n/sensitivity_diagnostics.json` reports `quant_stripped.fan_out_gt1_tensors = 345` vs `fp32.fan_out_gt1_tensors = 115` because both `pre_q` and `dq_out` tensors trace through QDQ to the same consumers. Harmless for `is_linear_chain` (already `False`), worth deduplicating if exact branch-count parity is desired.
-- **Unchanged low-risk subtleties in `sensitivity.py`:** single-hop QDQ tracing ([line 277](../../qaas/quant/sensitivity.py#L277)), `BRANCH_OPS` flagging constant-bias `Add`/`Sub`, order-dependent `duplicate_target` tie-breaking ([line 475](../../qaas/quant/sensitivity.py#L475)), `branched_positional_blocked` masking `fused_or_missing` when `pairs_spec` is empty ([lines 528–548](../../qaas/quant/sensitivity.py#L528-L548)), and concurrent `_sensitivity_tmp` collision if two jobs share the same `out_dir`.
-- **WSL2 benchmark tail jitter when threads are unpinned:** At `threads=None`, tiny `runs/chain` FP32 showed `p50=0.308 ms` / `p99=4.358 ms` at 100 runs. Pinning `--threads 4` on `runs/yolo11n_real` cut FP32 `std` from `47.322 ms` to `12.245 ms` (**3.86×**) and `p99` from `290.251 ms` to `105.291 ms` (**2.76×**).
-- **Hailo worker script not yet created:** `hailo_adapter.py` and `hailo_worker_contract.md` (`1.0`) are ready, while `scripts/hailo_compile_worker.py` still needs to be implemented inside the isolated `hailo_venv`.
-- **Minor layout note:** `models/.export_venv/` remains inside `models/` (properly gitignored via `.export_venv/` in [`.gitignore`](../../.gitignore)).
+- **Peak RAM & repeated model loads — Resolved:** Added optional `model` / `fp32_model` / `quant_model` reuse across [graph_info.py](../../qaas/analyzer/graph_info.py), [policy.py](../../qaas/quant/policy.py), [sensitivity.py](../../qaas/quant/sensitivity.py), [optimizer.py](../../qaas/quant/optimizer.py), and [cli.py](../../qaas/cli.py) (single `onnx.load` per command). Added optional `output_chunk_size` (`--output-chunk-size`): on `yolo11n.onnx` (`2` probe batches, `331/331` exact match), `output_chunk_size=0` ran in **`4.64s` / `1.10 GB` RSS** vs. `64` in `11.34s` / `1.17 GB` RSS (ORT's arena retains intermediate allocations across chunk evaluations, so `0` remains the optimal default).
+- **`quant_stripped.fan_out_gt1_tensors` parity — Resolved:** Origin-deduplicated consumer counting in `_build_tensor_topology()` now yields **`fp32=115 == quant_stripped=115`** on `yolo11n.onnx` (fixed from `345`).
+- **5 `sensitivity.py` subtleties — Resolved:** Implemented multi-hop cycle-guarded QDQ tracing (`_trace_qdq_origin`), `BRANCH_OPS` constant-bias `Add`/`Sub` check (`data_in_count > 1`), deterministic `duplicate_target` tie-breaking (`graph_output_dq` first, then lexicographical), `fused_or_missing` before `branched_positional_blocked`, and race-safe `work_dir/_sensitivity_tmp/<uuid>` cleanup.
+- **WSL2 benchmark tail jitter — Resolved:** `qaas run --threads` now defaults to `min(4, os.cpu_count() or 1)` (matching `qaas optimize` and `eval_coco_map.py`; `--threads 0` still selects ORT auto). On `runs/yolo11n_real`, `--threads 4` cut FP32 `std` from `47.322 ms` to `12.245 ms` (**3.86×**) and `p99` from `290.251 ms` to `105.291 ms` (**2.76×**).
+- **Hailo worker script — Implemented:** Created [hailo_compile_worker.py](../../scripts/hailo_compile_worker.py) honoring [hailo_worker_contract.md](../contracts/hailo_worker_contract.md) (`1.0`) with lazy `hailo_sdk_client` import; IPC round-trip verified in `test_hailo_worker_ipc_roundtrip`. (`~/hailo_ws/hailo_venv` is not yet populated on this WSL2 host.)
+- **Minor layout note:** `models/.export_venv/` remains inside `models/` (properly gitignored via `.export_venv/` in [`.gitignore`](../../.gitignore)) to avoid breaking console-script shebangs.
 
 ---
 
@@ -181,7 +181,7 @@ Following `4c8c2b0`, commit `413fc51` implemented all three phases from the QDQ 
 - **Phase 1 — Calibration & Ground-Truth Accuracy:** Added `letterbox_rgb()` (`--letterbox`) in [calib.py](../../qaas/quant/calib.py) and pure-NumPy held-out COCO `val2017` evaluator [eval_coco_map.py](../../scripts/eval_coco_map.py) (strictly excluding `runs/calib/calib_manifest.json` `image_id`s).
 - **Phase 2 — Upgraded Sensitivity & Policy:** Added single-pass `nmse` / `sqnr_db`, YOLO `box` vs. `class` `head_breakdown` in `compute_output_drift()`, Stage-2 leave-1-out `score_marginal_sensitivity()` in [sensitivity.py](../../qaas/quant/sensitivity.py), generic `detect_yolo_head_tail_nodes()` + `ranking_metric` / `min_mse` / `extra_excluded_nodes` in [policy.py](../../qaas/quant/policy.py), and updated [schema.py](../../qaas/report/schema.py) & [sensitivity_contract.md](../contracts/sensitivity_contract.md).
 - **Phase 3 — Two-Stage Optimizer & WSL2 OOM Fix:** Added [optimizer.py](../../qaas/quant/optimizer.py) and `qaas optimize` in [cli.py](../../qaas/cli.py). During initial validation on a **3.8 GiB WSL2 VM**, ORT's `Entropy` calibrator OOM-killed (`exit 137`) on 64 × `640×640` images; default `DEFAULT_PTQ_RECIPES` now runs 4 memory-safe `MinMax` recipes with `gc.collect()`, gating `Entropy`/`Percentile` behind `--include-histogram-methods`.
-- **Tests:** `.venv/bin/python -m pytest -q tests/` → **27 passed in 2.54s**.
+- **Tests:** `.venv/bin/python -m pytest -v tests/` → **36 passed in 2.88s**.
 
 ### Verified Held-Out COCO `val2017` `mAP` (`200` images, excluding `64` calib IDs)
 
@@ -198,15 +198,14 @@ Following `4c8c2b0`, commit `413fc51` implemented all three phases from the QDQ 
 
 ---
 
-## 4. Prioritized Next Steps (Post-`413fc51`)
+## 4. Prioritized Next Steps
 
 | Priority | Action | Concrete Target |
 |---|---|---|
 | **P0** | Close remaining `ΔmAP50-95` gap (`-0.050` / `-0.072`) | Test excluding `/model.10/m/m.0/attn/qkv/conv/Conv` on `YOLO11n`, evaluate `A16W8` / `QUInt16` activations, and run `--include-histogram-methods` (`Entropy`/`Percentile`) on a higher-RAM host |
 | **P0** | Scale held-out COCO `val2017` evaluation | Run `scripts/eval_coco_map.py` across `1,000+` (or all `4,936` non-calibration) `val2017` images for tight vendor baselines |
 | **P1** | Multi-hardware export variants | Produce `simplify=True` folded `yolov8n.onnx` and optional split-head (6-output) variants for Hailo DFC, TI TIDL, Qualcomm QNN, and NVIDIA TensorRT |
-| **P1** | Memory & diagnostics polish | Chunk intermediate fetches in `analyze_layer_sensitivity()` for models larger than `yolo11n.onnx` and deduplicate `pre_q` / `dq_out` in `quant_stripped.fan_out_gt1_tensors` |
-| **P2** | Implement Hailo DFC compile worker | Create `scripts/hailo_compile_worker.py` in isolated `hailo_venv` honoring [hailo_worker_contract.md](../contracts/hailo_worker_contract.md) (`1.0`); add mock/real worker integration test |
+| **P2** | Populate `hailo_venv` & run worker end-to-end | Install Hailo DFC inside `~/hailo_ws/hailo_venv` and run [hailo_compile_worker.py](../../scripts/hailo_compile_worker.py) against `models/yolov8n.onnx` and `models/yolo11n.onnx` |
 | **P2** | Run comparison helper | Add `qaas compare <run_a> <run_b>` to diff `report.json`, `sweep_results.json`, and `eval_map.json` artifacts |
 
 ---
@@ -264,4 +263,4 @@ Following `4c8c2b0`, commit `413fc51` implemented all three phases from the QDQ 
 | Subprocess timeout → `status: "error", error_stage: "timeout"` | Compliant | Default `timeout_s=1800`; verified by unit test |
 | Exit `0` with missing HEF → `status: "error", error_stage: "io"` | Compliant | Verified by unit test |
 | Worker JSON parsing (`--json-out` or trailing stdout line) | Compliant | Implemented in `_parse_worker_json` |
-| Actual `scripts/hailo_compile_worker.py` implementation | Pending | Next step (P2) |
+| Actual `scripts/hailo_compile_worker.py` implementation | Compliant (IPC) | Lazy `hailo_sdk_client` import; verified round-trip via `test_hailo_worker_ipc_roundtrip` (`hailo_venv` pending install) |

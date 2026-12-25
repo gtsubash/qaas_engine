@@ -1,8 +1,8 @@
 # Sensitivity Analyzer Contract
 
 - **Entry points:**
-  - `score_layer_sensitivity(fp32_model_path, quant_model_path, batches, work_dir, *, max_probe_batches=8, ranking_metric="cosine") -> list[dict[str, Any]]` (backwards-compatible wrapper returning ranked rows only).
-  - `analyze_layer_sensitivity(fp32_model_path, quant_model_path, batches, work_dir, *, max_probe_batches=8, ranking_metric="cosine") -> tuple[list[dict[str, Any]], dict[str, Any]]` returning `(ranked_rows, diagnostics)`.
+  - `score_layer_sensitivity(fp32_model_path, quant_model_path, batches, work_dir, *, max_probe_batches=8, ranking_metric="cosine", output_chunk_size=0, fp32_model=None, quant_model=None) -> list[dict[str, Any]]` (backwards-compatible wrapper returning ranked rows only).
+  - `analyze_layer_sensitivity(fp32_model_path, quant_model_path, batches, work_dir, *, max_probe_batches=8, ranking_metric="cosine", output_chunk_size=0, fp32_model=None, quant_model=None) -> tuple[list[dict[str, Any]], dict[str, Any]]` returning `(ranked_rows, diagnostics)`.
   - `compute_output_drift(fp32_model_path, quant_model_path, batches, *, max_probe_batches=8) -> dict[str, Any]` (lightweight graph-output-only drift helper with `nmse`, `sqnr_db`, and optional YOLO `head_breakdown` for `box` vs `class` channels).
   - `score_marginal_sensitivity(fp32_model_path, candidate_nodes, batches, *, base_excluded_nodes=None, calibration_cache_path=None, per_channel=False, calibrate_method=..., max_probe_batches=4, work_dir=...) -> list[dict[str, Any]]` (Stage-2 leave-1-out marginal output impact scorer).
 - **Return shape:** List of dicts sorted by unrounded `ranking_metric` (`cosine` | `mse` | `nmse` | `sqnr`, descending error / ascending `sqnr_db`), rounded to 6 decimals when serialized.
@@ -25,7 +25,8 @@
   - `ignored_tensors`: grouped lists/counts for `weight_dq`, `graph_input_dq`, `q_output`, `pre_q_matched`, and `augmentation_skipped`.
   - Reason codes include `no_match`, `fused_or_missing`, `branched_positional_blocked`, `duplicate_target`, `shape_mismatch`, `dtype_mismatch`, `non_finite`, and `non_numeric_or_unknown_type`.
 - **Invariants:**
-  - Always clean up `work_dir/_sensitivity_tmp` in a `finally` block.
+  - Always clean up `work_dir/_sensitivity_tmp` in a `finally` block (using a unique per-run subdirectory inside `_sensitivity_tmp` so concurrent jobs sharing `work_dir` do not collide; removing `_sensitivity_tmp` when empty).
+  - Deduplicate `quant_stripped.fan_out_gt1_tensors` by non-QDQ origin tensor so `pre_q` / `q_out` / `dq_out` wrappers are counted once.
   - Include existing `graph.output` tensors in matching and scoring.
   - Never silently fall back to positional pairing on non-linear graphs; only allow `linear_positional` when both FP32 and QDQ-stripped quantized graphs satisfy `is_linear_chain == True`. Log a warning and flag unmapped tensors with `branched_positional_blocked` otherwise.
   - Filter batch feeds to each session's declared input names before calling `sess.run()`.

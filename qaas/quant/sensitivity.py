@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import shutil
+import uuid
 from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
@@ -14,7 +15,9 @@ from onnx import TensorProto, helper, shape_inference
 logger = logging.getLogger(__name__)
 
 QDQ_OPS = frozenset({"QuantizeLinear", "DequantizeLinear"})
-BRANCH_OPS = frozenset({"Concat", "Add", "Split", "Slice", "Sub"})
+ALWAYS_BRANCH_OPS = frozenset({"Concat", "Split", "Slice"})
+DATA_MERGE_BRANCH_OPS = frozenset({"Add", "Sub"})
+BRANCH_OPS = ALWAYS_BRANCH_OPS | DATA_MERGE_BRANCH_OPS
 NUMERIC_TENSOR_TYPES = frozenset(
     {
         TensorProto.FLOAT,
@@ -105,7 +108,7 @@ def _build_tensor_topology(
 
         node_labels.add(label)
         compute_nodes.append((idx, node))
-        if node.op_type in BRANCH_OPS:
+        if node.op_type in ALWAYS_BRANCH_OPS:
             branch_ops_seen.add(node.op_type)
         non_empty_outputs = [out for out in node.output if out]
         if len(non_empty_outputs) > 1:
@@ -161,12 +164,32 @@ def _build_tensor_topology(
         producers[tensor_name] = _trace_producer(tensor_name)
         consumers[tensor_name] = _trace_consumers(tensor_name)
 
-    fan_out_gt1_tensors: list[str] = []
+    def _trace_origin_tensor(tensor_name: str) -> str:
+        visited: set[str] = set()
+        curr = tensor_name
+        while curr and curr not in visited:
+            visited.add(curr)
+            entry = raw_producers.get(curr)
+            if entry is None:
+                return curr
+            _, node = entry
+            if transparent_qdq and node.op_type in QDQ_OPS and node.input:
+                curr = node.input[0]
+                continue
+            return curr
+        return curr
+
+    origin_consumers: dict[str, set[str]] = defaultdict(set)
     for tensor_name in sorted(all_tensors):
         if tensor_name in non_data_tensors:
             continue
-        if len(consumers.get(tensor_name, [])) > 1:
-            fan_out_gt1_tensors.append(tensor_name)
+        origin = _trace_origin_tensor(tensor_name) if transparent_qdq else tensor_name
+        if origin in non_data_tensors:
+            continue
+        origin_consumers[origin].update(consumers.get(tensor_name, []))
+    fan_out_gt1_tensors: list[str] = sorted(
+        origin for origin, c_set in origin_consumers.items() if len(c_set) > 1
+    )
 
     def _is_non_data_input(tensor_name: str) -> bool:
         if tensor_name in non_data_tensors:
@@ -196,6 +219,8 @@ def _build_tensor_topology(
         )
         if data_in_count > 1:
             fan_in_gt1_nodes.append(_node_label(node, idx))
+            if node.op_type in DATA_MERGE_BRANCH_OPS:
+                branch_ops_seen.add(node.op_type)
 
     branch_reasons: list[str] = []
     if len(data_inputs) != 1:
@@ -255,13 +280,23 @@ def _analyze_quant_qdq(quant_model: onnx.ModelProto) -> dict[str, Any]:
     data_inputs = {inp.name for inp in graph.input if inp.name and inp.name not in initializers}
     graph_outputs = {out.name for out in graph.output if out.name}
 
+    qdq_input_by_out: dict[str, str] = {}
     q_input_by_out: dict[str, str] = {}
     q_outputs: set[str] = set()
     for node in graph.node:
-        if node.op_type == "QuantizeLinear" and node.input and node.output:
-            if node.output[0]:
-                q_input_by_out[node.output[0]] = node.input[0]
-                q_outputs.add(node.output[0])
+        if node.op_type in QDQ_OPS and node.input and node.output and node.output[0]:
+            qdq_input_by_out[node.output[0]] = node.input[0]
+        if node.op_type == "QuantizeLinear" and node.input and node.output and node.output[0]:
+            q_input_by_out[node.output[0]] = node.input[0]
+            q_outputs.add(node.output[0])
+
+    def _trace_qdq_origin(tensor_name: str) -> str:
+        visited: set[str] = set()
+        curr = tensor_name
+        while curr in qdq_input_by_out and curr not in visited:
+            visited.add(curr)
+            curr = qdq_input_by_out[curr]
+        return curr
 
     dq_to_orig: dict[str, str] = {}
     dq_role: dict[str, str] = {}
@@ -274,7 +309,7 @@ def _analyze_quant_qdq(quant_model: onnx.ModelProto) -> dict[str, Any]:
         if not dq_out:
             continue
         dq_in = node.input[0]
-        orig_tensor = q_input_by_out.get(dq_in, dq_in)
+        orig_tensor = _trace_qdq_origin(dq_in)
         dq_to_orig[dq_out] = orig_tensor
 
         if orig_tensor in param_tensors:
@@ -490,11 +525,18 @@ def _match_tensors(
             used_quant.add(q_name)
 
     # 2. DequantizeLinear -> original FP32 tensor match (post-QDQ activations & outputs).
-    for q_name in quant_out_names:
-        if q_name in used_quant or q_name in q_outputs:
-            continue
-        if dq_role.get(q_name) not in {"activation_dq", "graph_output_dq"}:
-            continue
+    # Sort deterministically so `duplicate_target` tie-breaking never depends on output ordering.
+    dq_candidates = sorted(
+        (
+            q_name
+            for q_name in quant_out_names
+            if q_name not in used_quant
+            and q_name not in q_outputs
+            and dq_role.get(q_name) in {"activation_dq", "graph_output_dq"}
+        ),
+        key=lambda q: (0 if dq_role.get(q) == "graph_output_dq" else 1, q),
+    )
+    for q_name in dq_candidates:
         mapped = dq_to_orig.get(q_name)
         if not mapped or mapped not in fp32_set:
             continue
@@ -554,12 +596,12 @@ def _match_tensors(
     for f_name in fp32_out_names:
         if f_name in used_fp32:
             continue
-        if positional_fallback_blocked:
-            reason = "branched_positional_blocked"
-        elif _is_fused_or_missing(
+        if _is_fused_or_missing(
             f_name, fp32_topo, fp32_node_outputs, quant_topo["node_labels"], used_fp32
         ):
             reason = "fused_or_missing"
+        elif positional_fallback_blocked:
+            reason = "branched_positional_blocked"
         else:
             reason = "no_match"
         unmapped_fp32.append(_unmapped_entry(f_name, fp32_topo, reason))
@@ -623,10 +665,15 @@ def analyze_layer_sensitivity(
     *,
     max_probe_batches: int = 8,
     ranking_metric: str = "cosine",
+    output_chunk_size: int = 0,
+    fp32_model: onnx.ModelProto | None = None,
+    quant_model: onnx.ModelProto | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Scores per-tensor drift and returns `(ranked_rows, diagnostics)` with node mappings."""
     if max_probe_batches < 1:
         raise ValueError(f"max_probe_batches must be >= 1, got {max_probe_batches}")
+    if output_chunk_size < 0:
+        raise ValueError(f"output_chunk_size must be >= 0, got {output_chunk_size}")
     metric_key = ranking_metric.lower()
     if metric_key not in {"cosine", "mse", "nmse", "sqnr"}:
         raise ValueError(
@@ -635,8 +682,10 @@ def analyze_layer_sensitivity(
     fp32_path = Path(fp32_model_path)
     quant_path = Path(quant_model_path)
 
-    fp32_model = onnx.load(str(fp32_path))
-    quant_model = onnx.load(str(quant_path))
+    if fp32_model is None:
+        fp32_model = onnx.load(str(fp32_path))
+    if quant_model is None:
+        quant_model = onnx.load(str(quant_path))
 
     fp32_topo = _build_tensor_topology(fp32_model, transparent_qdq=False)
     quant_topo = _build_tensor_topology(quant_model, transparent_qdq=True)
@@ -657,8 +706,8 @@ def analyze_layer_sensitivity(
         )
         return [], diagnostics
 
-    tmp_dir = Path(work_dir) / "_sensitivity_tmp"
-    shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_root = Path(work_dir) / "_sensitivity_tmp"
+    tmp_dir = tmp_root / uuid.uuid4().hex
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
     try:
@@ -713,28 +762,37 @@ def analyze_layer_sensitivity(
         probe_batches = batches[: min(len(batches), max_probe_batches)]
         total_probe_batches = len(probe_batches)
 
+        pair_chunks = (
+            [pairs_spec[i : i + output_chunk_size] for i in range(0, len(pairs_spec), output_chunk_size)]
+            if output_chunk_size > 0
+            else [pairs_spec]
+        )
         for batch_idx, feed in enumerate(probe_batches):
             fp32_feed = {k: v for k, v in feed.items() if k in fp32_input_names}
             quant_feed = {k: v for k, v in feed.items() if k in quant_input_names}
-            fp32_vals = dict(zip(needed_fp32, fp32_sess.run(needed_fp32, fp32_feed)))
-            quant_vals = dict(zip(needed_quant, quant_sess.run(needed_quant, quant_feed)))
-            for pair in pairs_spec:
-                f_name, q_name, _ = pair
-                a = fp32_vals[f_name]
-                b = quant_vals[q_name]
-                if a.shape != b.shape:
-                    pair_issues[pair].append((batch_idx, "shape_mismatch"))
-                    continue
-                if not (
-                    np.issubdtype(a.dtype, np.number) and np.issubdtype(b.dtype, np.number)
-                ):
-                    pair_issues[pair].append((batch_idx, "dtype_mismatch"))
-                    continue
-                metrics = _pair_metrics(a, b)
-                if not all(np.isfinite(v) for v in metrics.values()):
-                    pair_issues[pair].append((batch_idx, "non_finite"))
-                    continue
-                accum[pair].append(metrics)
+            for chunk in pair_chunks:
+                chunk_fp32 = sorted({f for f, _, _ in chunk})
+                chunk_quant = sorted({q for _, q, _ in chunk})
+                fp32_vals = dict(zip(chunk_fp32, fp32_sess.run(chunk_fp32, fp32_feed)))
+                quant_vals = dict(zip(chunk_quant, quant_sess.run(chunk_quant, quant_feed)))
+                for pair in chunk:
+                    f_name, q_name, _ = pair
+                    a = fp32_vals[f_name]
+                    b = quant_vals[q_name]
+                    if a.shape != b.shape:
+                        pair_issues[pair].append((batch_idx, "shape_mismatch"))
+                        continue
+                    if not (
+                        np.issubdtype(a.dtype, np.number) and np.issubdtype(b.dtype, np.number)
+                    ):
+                        pair_issues[pair].append((batch_idx, "dtype_mismatch"))
+                        continue
+                    metrics = _pair_metrics(a, b)
+                    if not all(np.isfinite(v) for v in metrics.values()):
+                        pair_issues[pair].append((batch_idx, "non_finite"))
+                        continue
+                    accum[pair].append(metrics)
+                del fp32_vals, quant_vals
 
         raw_ranked: list[tuple[tuple[float, float], dict[str, Any]]] = []
         skipped_pairs: list[dict[str, Any]] = []
@@ -802,9 +860,14 @@ def analyze_layer_sensitivity(
         diagnostics["summary"]["skipped_pair_count"] = len(skipped_pairs)
         diagnostics["summary"]["partial_batch_issue_count"] = len(partial_batch_issues)
         diagnostics["summary"]["ranking_metric"] = metric_key
+        diagnostics["summary"]["output_chunk_size"] = output_chunk_size
         return ranked, diagnostics
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+        try:
+            tmp_root.rmdir()
+        except OSError:
+            pass
 
 
 def compute_output_drift(
@@ -1014,6 +1077,9 @@ def score_layer_sensitivity(
     *,
     max_probe_batches: int = 8,
     ranking_metric: str = "cosine",
+    output_chunk_size: int = 0,
+    fp32_model: onnx.ModelProto | None = None,
+    quant_model: onnx.ModelProto | None = None,
 ) -> list[dict[str, Any]]:
     """Computes per-tensor cosine drift, MSE, NMSE, and SQNR between FP32 and quantized ONNX runs."""
     ranked, _ = analyze_layer_sensitivity(
@@ -1023,5 +1089,8 @@ def score_layer_sensitivity(
         work_dir,
         max_probe_batches=max_probe_batches,
         ranking_metric=ranking_metric,
+        output_chunk_size=output_chunk_size,
+        fp32_model=fp32_model,
+        quant_model=quant_model,
     )
     return ranked

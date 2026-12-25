@@ -75,11 +75,13 @@ qaas_engine/
 ├── scripts/
 │   ├── sample_calib.py         # Stratified COCO/local calibration sampler
 │   ├── eval_coco_map.py        # Pure-NumPy held-out COCO val2017 mAP evaluator
+│   ├── hailo_compile_worker.py # Isolated Hailo DFC worker (contract v1.0, lazy SDK import)
 │   └── agy_sensitivity.sh      # Sensitivity verification / workflow helper
 ├── tests/
 │   ├── test_sensitivity_mapping.py
 │   ├── test_hardening.py
-│   └── test_qdq_phases.py
+│   ├── test_qdq_phases.py
+│   └── test_gaps_fixes.py
 ├── docs/
 │   ├── design.md               # Living technical design document
 │   ├── contracts/
@@ -191,11 +193,12 @@ If `calib_imgs/` is empty or missing, `qaas run` logs an explicit warning and fa
 | `--top-k-exclude` | `10` | Max nodes excluded in mixed-precision policy (`>= 0`) |
 | `--runs` | `100` | Timed benchmark iterations per variant (`>= 1`) |
 | `--warmup` | `15` | Untimed warmup iterations per variant (`>= 0`) |
-| `--threads` | `0` | ORT `intra_op_num_threads` (`0` = ORT default) |
+| `--threads` | `min(4, cpu_count)` | ORT `intra_op_num_threads` (`0` = ORT default) |
 | `--imgsz` | `640` | Fallback spatial size for dynamic dims (batch axis defaults to `1`) |
 | `--per-channel` | `False` | Enable per-channel weight quantization |
 | `--calibrate-method` | `MinMax` | `MinMax`, `Entropy`, `Percentile`, or `Distribution` |
 | `--max-probe-batches` | `8` | Max batches evaluated during sensitivity & output drift scoring |
+| `--output-chunk-size` | `0` | Score sensitivity outputs in chunks of `N` pairs (`0` = single pass) |
 | `--letterbox` | `False` | Use aspect-preserving YOLO letterbox preprocessing |
 | `--ranking-metric` | `cosine` | Sensitivity ranking metric: `cosine`, `mse`, `nmse`, or `sqnr` |
 | `--min-mse` | `0.0` | Ignore rows below this MSE when excluding nodes |
@@ -212,6 +215,7 @@ If `calib_imgs/` is empty or missing, `qaas run` logs an explicit warning and fa
 | `--imgsz` | `640` | Fallback spatial size for dynamic inputs |
 | `--letterbox` | `True` | Use aspect-preserving YOLO letterbox preprocessing |
 | `--max-probe-batches` | `8` | Max batches used for drift scoring |
+| `--output-chunk-size` | `0` | Score Stage-1 sensitivity outputs in chunks of `N` pairs (`0` = single pass) |
 | `--candidate-pool` | `10` | Stage-1 candidate nodes passed to marginal scoring |
 | `--max-exclude` | `5` | Max greedy marginal exclusions |
 | `--min-improvement` | `1e-5` | Minimum composite drift improvement required to accept a node |
@@ -287,6 +291,7 @@ Hailo Dataflow Compiler (DFC) dependencies live in a separate Python environment
   - `HAILO_VENV_PYTHON` (default: `~/hailo_ws/hailo_venv/bin/python`)
   - `HAILO_WORKER_SCRIPT` (default: `<repo_root>/scripts/hailo_compile_worker.py`)
 - Returns `status: "skipped"` when the venv or worker script is not yet installed, enforces `timeout_s=1800`, validates input ONNX and output `.hef` existence, and parses structured JSON status output.
+- [scripts/hailo_compile_worker.py](scripts/hailo_compile_worker.py) implements the worker side with lazy `hailo_sdk_client` imports (verified via IPC round-trip tests; ready to run once `hailo_venv` is populated).
 
 ---
 
@@ -302,7 +307,7 @@ Hailo Dataflow Compiler (DFC) dependencies live in a separate Python environment
 ./scripts/agy_sensitivity.sh verify
 ```
 
-Current suite status: **27 passed in 2.54s**.
+Current suite status: **36 passed in 2.88s**.
 
 ---
 
@@ -311,8 +316,8 @@ Current suite status: **27 passed in 2.54s**.
 1. **Close remaining `ΔmAP50-95` gap (`-0.050` / `-0.072`):** Test excluding `/model.10/m/m.0/attn/qkv/conv/Conv` on `YOLO11n`, evaluate `A16W8` / `QUInt16` activations, and run `--include-histogram-methods` (`Entropy`/`Percentile`) on a higher-RAM host.
 2. **Scale held-out COCO `val2017` evaluation:** Evaluate `1,000+` (or all `4,936` non-calibration) `val2017` images before cross-vendor handoff.
 3. **Prepare multi-hardware exports:** Generate `simplify=True` folded `yolov8n.onnx` and optional split-head (6-output) variants for Hailo, TI TIDL, Qualcomm QNN, and NVIDIA TensorRT.
-4. **Harden memory & diagnostics:** Chunk intermediate fetches in `analyze_layer_sensitivity()`, deduplicate `quant_stripped.fan_out_gt1_tensors`, and add `qaas compare <run_a> <run_b>`.
-5. **Implement Hailo worker:** Build `scripts/hailo_compile_worker.py` in isolated `hailo_venv` conforming to [hailo_worker_contract.md](docs/contracts/hailo_worker_contract.md).
+4. **Run Hailo worker in `hailo_venv`:** Install Hailo DFC inside `~/hailo_ws/hailo_venv` and run [scripts/hailo_compile_worker.py](scripts/hailo_compile_worker.py) against `models/yolov8n.onnx` and `models/yolo11n.onnx`.
+5. **Add run comparison helper:** Add `qaas compare <run_a> <run_b>` to diff `report.json`, `sweep_results.json`, and `eval_map.json`.
 
 ---
 

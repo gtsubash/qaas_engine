@@ -64,13 +64,20 @@ def run(
     top_k_exclude: int = typer.Option(10, min=0, help="Nodes to exclude in mixed-precision policy"),
     runs: int = typer.Option(100, min=1, help="Benchmark iterations per variant"),
     warmup: int = typer.Option(15, min=0, help="Warmup iterations per variant"),
-    threads: int = typer.Option(0, min=0, help="ORT intra-op thread count (0 = ORT default)"),
+    threads: int = typer.Option(
+        min(4, os.cpu_count() or 1),
+        min=0,
+        help="ORT intra-op thread count (0 = ORT default; defaults to min(4, cpu_count) for WSL2 stability)",
+    ),
     imgsz: int = typer.Option(640, min=1, help="Fallback spatial size for dynamic inputs"),
     per_channel: bool = typer.Option(False, help="Enable per-channel weight quantization"),
     calibrate_method: str = typer.Option(
         "MinMax", help="Calibration method: MinMax, Entropy, Percentile, Distribution"
     ),
     max_probe_batches: int = typer.Option(8, min=1, help="Max batches used for sensitivity scoring"),
+    output_chunk_size: int = typer.Option(
+        0, min=0, help="Score sensitivity outputs in chunks of N pairs (0 = single pass)"
+    ),
     letterbox: bool = typer.Option(False, help="Use aspect-preserving YOLO letterbox preprocessing"),
     ranking_metric: str = typer.Option(
         "cosine", help="Sensitivity ranking metric: cosine, mse, nmse, sqnr"
@@ -97,7 +104,8 @@ def run(
     ort_calib_method = _CALIB_METHODS[calib_key]
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    info = analyze_onnx(model)
+    fp32_model = onnx.load(str(model))
+    info = analyze_onnx(model, model=fp32_model)
     inputs = info.get("inputs", [])
     if not inputs:
         raise typer.BadParameter(f"Model {model} declares no graph inputs.")
@@ -140,6 +148,8 @@ def run(
         out_dir,
         max_probe_batches=max_probe_batches,
         ranking_metric=ranking_metric,
+        output_chunk_size=output_chunk_size,
+        fp32_model=fp32_model,
     )
     (out_dir / "sensitivity_rows.json").write_text(
         json.dumps(sensitivity, indent=2), encoding="utf-8"
@@ -148,7 +158,9 @@ def run(
         json.dumps(diagnostics, indent=2), encoding="utf-8"
     )
     op_filter = {s.strip() for s in exclude_op_types.split(",") if s.strip()} or None
-    extra_excl = detect_yolo_head_tail_nodes(model) if exclude_head_tail else None
+    extra_excl = (
+        detect_yolo_head_tail_nodes(model, fp32_model=fp32_model) if exclude_head_tail else None
+    )
     policy = build_mixed_precision_policy(
         model,
         sensitivity,
@@ -158,6 +170,7 @@ def run(
         ranking_metric=ranking_metric,
         min_mse=min_mse,
         extra_excluded_nodes=extra_excl,
+        fp32_model=fp32_model,
     )
     save_policy(policy, out_dir / "policy.json")
 
@@ -264,6 +277,9 @@ def optimize(
     imgsz: int = typer.Option(640, min=1, help="Fallback spatial size for dynamic inputs"),
     letterbox: bool = typer.Option(True, help="Use aspect-preserving YOLO letterbox preprocessing"),
     max_probe_batches: int = typer.Option(8, min=1, help="Max batches used for drift scoring"),
+    output_chunk_size: int = typer.Option(
+        0, min=0, help="Score Stage-1 sensitivity outputs in chunks of N pairs (0 = single pass)"
+    ),
     candidate_pool: int = typer.Option(10, min=0, help="Stage-1 candidate nodes for marginal scoring"),
     max_exclude: int = typer.Option(5, min=0, help="Max greedy marginal exclusions"),
     min_improvement: float = typer.Option(1e-5, min=0.0, help="Minimum composite drift improvement to accept"),
@@ -280,7 +296,8 @@ def optimize(
     """Sweep PTQ recipes and run greedy marginal mixed-precision optimization with revert-on-regression."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     out_dir.mkdir(parents=True, exist_ok=True)
-    info = analyze_onnx(model)
+    fp32_model = onnx.load(str(model))
+    info = analyze_onnx(model, model=fp32_model)
     inputs = info.get("inputs", [])
     if not inputs:
         raise typer.BadParameter(f"Model {model} declares no graph inputs.")
@@ -308,6 +325,8 @@ def optimize(
         target_composite=target_composite,
         exclude_op_types=op_filter,
         ranking_metric=ranking_metric,
+        output_chunk_size=output_chunk_size,
+        fp32_model=fp32_model,
     )
 
     intra_threads = threads if threads > 0 else None

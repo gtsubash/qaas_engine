@@ -36,11 +36,6 @@ def _method_label(method: Any) -> str:
     return getattr(method, "name", str(method))
 
 
-def _real_node_names(fp32_model_path: str | Path) -> set[str]:
-    model = onnx.load(str(fp32_model_path))
-    return {n.name for n in model.graph.node if n.name}
-
-
 def optimize_qdq_model(
     fp32_model_path: str | Path,
     batches: list[dict[str, np.ndarray]],
@@ -54,6 +49,8 @@ def optimize_qdq_model(
     target_composite: float = 0.0,
     exclude_op_types: set[str] | None = None,
     ranking_metric: str = "nmse",
+    output_chunk_size: int = 0,
+    fp32_model: onnx.ModelProto | None = None,
 ) -> dict[str, Any]:
     """Sweeps PTQ recipes then runs a greedy marginal mixed-precision loop with revert-on-regression."""
     out_root = Path(out_dir)
@@ -63,8 +60,9 @@ def optimize_qdq_model(
     tmp_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        head_tail = detect_yolo_head_tail_nodes(fp32_model_path)
-        real_names = _real_node_names(fp32_model_path)
+        loaded_fp32 = fp32_model if fp32_model is not None else onnx.load(str(fp32_model_path))
+        head_tail = detect_yolo_head_tail_nodes(fp32_model_path, fp32_model=loaded_fp32)
+        real_names = {n.name for n in loaded_fp32.graph.node if n.name}
         sweep_entries: list[dict[str, Any]] = []
         best_ptq: dict[str, Any] | None = None
         best_ptq_key = (float("inf"), float("inf"))
@@ -144,6 +142,8 @@ def optimize_qdq_model(
             out_root,
             max_probe_batches=max_probe_batches,
             ranking_metric=ranking_metric,
+            output_chunk_size=output_chunk_size,
+            fp32_model=loaded_fp32,
         )
         (out_root / "sensitivity_rows.json").write_text(
             json.dumps(sens_rows, indent=2), encoding="utf-8"
@@ -162,6 +162,7 @@ def optimize_qdq_model(
             exclude_op_types=exclude_op_types,
             ranking_metric=ranking_metric,
             extra_excluded_nodes=base_excl_nodes,
+            fp32_model=loaded_fp32,
         )
         candidates = [
             n

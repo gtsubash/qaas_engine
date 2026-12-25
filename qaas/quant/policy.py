@@ -12,13 +12,17 @@ _HEAD_TAIL_OPS = frozenset(
 )
 
 
-def detect_yolo_head_tail_nodes(fp32_model_path: str | Path) -> list[str]:
+def detect_yolo_head_tail_nodes(
+    fp32_model_path: str | Path,
+    *,
+    fp32_model: onnx.ModelProto | None = None,
+) -> list[str]:
     """Finds named post-Conv decode tail nodes (e.g., DFL/Concat/Mul_2/Sub_1/Sigmoid) generically.
 
     Walks backward from each graph output through decode ops and stops at `Conv` nodes
     (preserving vendor-agnostic head detection without hardcoded layer prefixes).
     """
-    model = onnx.load(str(fp32_model_path))
+    model = fp32_model if fp32_model is not None else onnx.load(str(fp32_model_path))
     producers: dict[str, onnx.NodeProto] = {}
     for node in model.graph.node:
         for out_name in node.output:
@@ -73,6 +77,7 @@ def build_mixed_precision_policy(
     ranking_metric: str = "cosine",
     min_mse: float = 0.0,
     extra_excluded_nodes: list[str] | None = None,
+    fp32_model: onnx.ModelProto | None = None,
 ) -> dict[str, Any]:
     """Maps high-drift output tensors back to real FP32 ONNX node names for exclusion.
 
@@ -86,7 +91,7 @@ def build_mixed_precision_policy(
             f"Unsupported ranking_metric '{ranking_metric}'. Choose from: cosine, mse, nmse, sqnr."
         )
 
-    model = onnx.load(str(fp32_model_path))
+    model = fp32_model if fp32_model is not None else onnx.load(str(fp32_model_path))
     real_node_names: set[str] = set()
     tensor_to_node: dict[str, str] = {}
     node_op_types: dict[str, str] = {}
