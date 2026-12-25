@@ -118,8 +118,8 @@ def write_diff_report(
                     "",
                     "## End-to-End Output Drift (FP32 Reference)",
                     "",
-                    "| Output | INT8 Cosine Drift | Mixed Cosine Drift | INT8 MSE | Mixed MSE |",
-                    "|---|---:|---:|---:|---:|",
+                    "| Output | INT8 Drift | Mixed Drift | INT8 MSE | Mixed MSE | INT8 NMSE | Mixed NMSE | INT8 SQNR (dB) | Mixed SQNR (dB) |",
+                    "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
                 ]
             )
             for out_name in shared_outs:
@@ -127,8 +127,24 @@ def write_diff_report(
                 m_row = mixed_outs.get(out_name, {})
                 md_lines.append(
                     f"| `{out_name}` | {i_row.get('cosine_drift', '-')} | {m_row.get('cosine_drift', '-')} | "
-                    f"{i_row.get('mse', '-')} | {m_row.get('mse', '-')} |"
+                    f"{i_row.get('mse', '-')} | {m_row.get('mse', '-')} | "
+                    f"{i_row.get('nmse', '-')} | {m_row.get('nmse', '-')} | "
+                    f"{i_row.get('sqnr_db', '-')} | {m_row.get('sqnr_db', '-')} |"
                 )
+                i_hb = i_row.get("head_breakdown")
+                m_hb = m_row.get("head_breakdown")
+                if i_hb or m_hb:
+                    i_hb = i_hb or {}
+                    m_hb = m_hb or {}
+                    for part in ("box", "class"):
+                        ip = i_hb.get(part, {})
+                        mp = m_hb.get(part, {})
+                        md_lines.append(
+                            f"| `{out_name} [{part}]` | {ip.get('cosine_drift', '-')} | {mp.get('cosine_drift', '-')} | "
+                            f"{ip.get('mse', '-')} | {mp.get('mse', '-')} | "
+                            f"{ip.get('nmse', '-')} | {mp.get('nmse', '-')} | "
+                            f"{ip.get('sqnr_db', '-')} | {mp.get('sqnr_db', '-')} |"
+                        )
 
     excluded_nodes = policy.get("excluded_nodes", [])
     top_rows = policy.get("top_sensitive_tensors", [])
@@ -151,15 +167,16 @@ def write_diff_report(
                 "",
                 "## Top Sensitive Tensors",
                 "",
-                "| Tensor | Match | Producer | Quant Producer | Cosine Drift | MSE |",
-                "|---|---|---|---|---:|---:|",
+                "| Tensor | Match | Producer | Quant Producer | Cosine Drift | MSE | NMSE | SQNR (dB) |",
+                "|---|---|---|---|---:|---:|---:|---:|",
             ]
         )
         for row in top_rows:
             md_lines.append(
                 f"| `{row.get('tensor', '')}` | `{row.get('match_source', '-')}` | "
                 f"`{row.get('producer_node', '-')}` | `{row.get('quant_producer_node', '-')}` | "
-                f"{row.get('cosine_drift', '-')} | {row.get('mse', '-')} |"
+                f"{row.get('cosine_drift', '-')} | {row.get('mse', '-')} | "
+                f"{row.get('nmse', '-')} | {row.get('sqnr_db', '-')} |"
             )
 
     md_path = root / "report.md"

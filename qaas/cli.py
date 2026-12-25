@@ -16,7 +16,8 @@ from rich.table import Table
 from qaas.analyzer.graph_info import analyze_onnx
 from qaas.backends.ort_runner import OrtRunner
 from qaas.quant.calib import DictCalibrationDataReader, load_calib_batches_with_meta
-from qaas.quant.policy import build_mixed_precision_policy, save_policy
+from qaas.quant.optimizer import optimize_qdq_model
+from qaas.quant.policy import build_mixed_precision_policy, detect_yolo_head_tail_nodes, save_policy
 from qaas.quant.sensitivity import analyze_layer_sensitivity, compute_output_drift
 from qaas.report.schema import write_diff_report
 
@@ -70,6 +71,20 @@ def run(
         "MinMax", help="Calibration method: MinMax, Entropy, Percentile, Distribution"
     ),
     max_probe_batches: int = typer.Option(8, min=1, help="Max batches used for sensitivity scoring"),
+    letterbox: bool = typer.Option(False, help="Use aspect-preserving YOLO letterbox preprocessing"),
+    ranking_metric: str = typer.Option(
+        "cosine", help="Sensitivity ranking metric: cosine, mse, nmse, sqnr"
+    ),
+    min_mse: float = typer.Option(0.0, min=0.0, help="Ignore rows below this MSE when excluding nodes"),
+    exclude_op_types: str = typer.Option(
+        "", help="Comma-separated op-type allowlist for exclusions (e.g. Conv,MatMul)"
+    ),
+    prefer_fp32_producer: bool = typer.Option(
+        False, help="Exclude FP32 producer_node instead of QDQ-transparent quant_producer_node"
+    ),
+    exclude_head_tail: bool = typer.Option(
+        False, help="Keep detected post-Conv decode tail nodes in FP32"
+    ),
 ) -> None:
     """Run FP32 baseline, INT8 PTQ, sensitivity scoring, mixed-precision export, and diff report."""
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
@@ -93,7 +108,7 @@ def run(
     inp_meta = inputs[0]
     shape = _resolve_input_shape(inp_meta.get("shape", []), imgsz)
     batches, calib_meta = load_calib_batches_with_meta(
-        calib_dir, inp_meta["name"], shape, max_samples=samples
+        calib_dir, inp_meta["name"], shape, max_samples=samples, letterbox=letterbox
     )
     if calib_meta["calibration_source"] == "synthetic":
         console.print(
@@ -124,6 +139,7 @@ def run(
         batches,
         out_dir,
         max_probe_batches=max_probe_batches,
+        ranking_metric=ranking_metric,
     )
     (out_dir / "sensitivity_rows.json").write_text(
         json.dumps(sensitivity, indent=2), encoding="utf-8"
@@ -131,7 +147,18 @@ def run(
     (out_dir / "sensitivity_diagnostics.json").write_text(
         json.dumps(diagnostics, indent=2), encoding="utf-8"
     )
-    policy = build_mixed_precision_policy(model, sensitivity, top_k_exclude=top_k_exclude)
+    op_filter = {s.strip() for s in exclude_op_types.split(",") if s.strip()} or None
+    extra_excl = detect_yolo_head_tail_nodes(model) if exclude_head_tail else None
+    policy = build_mixed_precision_policy(
+        model,
+        sensitivity,
+        top_k_exclude=top_k_exclude,
+        prefer_quant_producer=not prefer_fp32_producer,
+        exclude_op_types=op_filter,
+        ranking_metric=ranking_metric,
+        min_mse=min_mse,
+        extra_excluded_nodes=extra_excl,
+    )
     save_policy(policy, out_dir / "policy.json")
 
     mixed_path = out_dir / "model_mixed.onnx"
@@ -226,6 +253,69 @@ def run(
         )
     console.print(table)
     console.print(f"Saved report: {md_path} and {json_path}")
+
+
+@app.command()
+def optimize(
+    model: Path = typer.Argument(..., exists=True, help="Input FP32 ONNX model"),
+    calib_dir: Path = typer.Argument(..., help="Directory of calibration images"),
+    out_dir: Path = typer.Option(Path("runs/opt"), help="Output artifact directory"),
+    samples: int = typer.Option(64, min=1, help="Number of calibration samples"),
+    imgsz: int = typer.Option(640, min=1, help="Fallback spatial size for dynamic inputs"),
+    letterbox: bool = typer.Option(True, help="Use aspect-preserving YOLO letterbox preprocessing"),
+    max_probe_batches: int = typer.Option(8, min=1, help="Max batches used for drift scoring"),
+    candidate_pool: int = typer.Option(10, min=0, help="Stage-1 candidate nodes for marginal scoring"),
+    max_exclude: int = typer.Option(5, min=0, help="Max greedy marginal exclusions"),
+    min_improvement: float = typer.Option(1e-5, min=0.0, help="Minimum composite drift improvement to accept"),
+    target_composite: float = typer.Option(0.0, min=0.0, help="Early-stop composite drift target"),
+    ranking_metric: str = typer.Option("nmse", help="Stage-1 metric: cosine, mse, nmse, sqnr"),
+    exclude_op_types: str = typer.Option("", help="Comma-separated op-type allowlist for candidates"),
+    runs: int = typer.Option(50, min=1, help="Benchmark iterations for FP32 vs best model"),
+    warmup: int = typer.Option(10, min=0, help="Warmup iterations for benchmarking"),
+    threads: int = typer.Option(4, min=0, help="ORT intra-op thread count (0 = ORT default)"),
+) -> None:
+    """Sweep PTQ recipes and run greedy marginal mixed-precision optimization with revert-on-regression."""
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    info = analyze_onnx(model)
+    inputs = info.get("inputs", [])
+    if not inputs:
+        raise typer.BadParameter(f"Model {model} declares no graph inputs.")
+    inp_meta = inputs[0]
+    shape = _resolve_input_shape(inp_meta.get("shape", []), imgsz)
+    batches, calib_meta = load_calib_batches_with_meta(
+        calib_dir, inp_meta["name"], shape, max_samples=samples, letterbox=letterbox
+    )
+    op_filter = {s.strip() for s in exclude_op_types.split(",") if s.strip()} or None
+
+    result = optimize_qdq_model(
+        model,
+        batches,
+        out_dir,
+        max_probe_batches=max_probe_batches,
+        candidate_pool=candidate_pool,
+        max_exclude=max_exclude,
+        min_improvement=min_improvement,
+        target_composite=target_composite,
+        exclude_op_types=op_filter,
+        ranking_metric=ranking_metric,
+    )
+
+    intra_threads = threads if threads > 0 else None
+    runner = OrtRunner()
+    fp32_b = runner.benchmark(str(model), runs=runs, warmup=warmup, precision_mode="FP32", intra_op_num_threads=intra_threads, spatial_fallback=imgsz)
+    best_b = runner.benchmark(result["best_model_path"], runs=runs, warmup=warmup, precision_mode="BEST_QDQ", intra_op_num_threads=intra_threads, spatial_fallback=imgsz)
+    result["calibration"] = calib_meta
+    result["benchmarks"] = {"fp32": fp32_b.__dict__, "best_qdq": best_b.__dict__}
+    (out_dir / "sweep_results.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+
+    console.print(
+        f"Winning recipe: {result['winning_ptq_recipe']['name']} | "
+        f"excluded={len(result['final_policy']['excluded_nodes'])} | "
+        f"composite={result['final_policy']['final_composite_score']} | "
+        f"stop={result['stop_reason']} | "
+        f"FP32 p50={fp32_b.p50_ms}ms vs BEST p50={best_b.p50_ms}ms ({best_b.artifact_mb} MB)"
+    )
 
 
 if __name__ == "__main__":

@@ -351,12 +351,19 @@ def _build_node_output_map(model: onnx.ModelProto) -> dict[str, str]:
     return mapping
 
 
-def _pair_drift_metrics(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
-    """Computes (cosine_drift, mse) in a single float64 pass with zero-norm guards."""
+def _pair_metrics(a: np.ndarray, b: np.ndarray) -> dict[str, float]:
+    """Computes cosine_drift, mse, nmse, and sqnr_db in a single float64 pass."""
     va = a.reshape(-1).astype(np.float64)
     vb = b.reshape(-1).astype(np.float64)
     diff = va - vb
     mse = float(np.mean(diff * diff))
+    if mse == 0.0:
+        mse = 0.0
+    var_a = float(np.var(va))
+    power_a = float(np.mean(va * va))
+    nmse = 0.0 if mse == 0.0 else float(mse / (var_a + 1e-12))
+    sqnr_db = 100.0 if mse == 0.0 else float(10.0 * np.log10((power_a + 1e-12) / (mse + 1e-12)))
+
     norm_a = float(np.linalg.norm(va))
     norm_b = float(np.linalg.norm(vb))
     if norm_a == 0.0 and norm_b == 0.0:
@@ -367,7 +374,29 @@ def _pair_drift_metrics(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
         cos = float(np.dot(va, vb) / (norm_a * norm_b))
         cos = min(1.0, max(-1.0, cos))
     drift = 0.0 if (1.0 - cos) == 0.0 else float(1.0 - cos)
-    return drift, mse
+    return {
+        "cosine_drift": drift,
+        "mse": mse,
+        "nmse": nmse,
+        "sqnr_db": sqnr_db,
+    }
+
+
+def _pair_drift_metrics(a: np.ndarray, b: np.ndarray) -> tuple[float, float]:
+    """Computes (cosine_drift, mse) in a single float64 pass with zero-norm guards."""
+    m = _pair_metrics(a, b)
+    return m["cosine_drift"], m["mse"]
+
+
+def _ranking_sort_key(metrics: dict[str, float], ranking_metric: str) -> tuple[float, float]:
+    metric = ranking_metric.lower()
+    if metric == "mse":
+        return (metrics["mse"], metrics["cosine_drift"])
+    if metric == "nmse":
+        return (metrics["nmse"], metrics["mse"])
+    if metric == "sqnr":
+        return (-metrics["sqnr_db"], metrics["nmse"])
+    return (metrics["cosine_drift"], metrics["mse"])
 
 
 def _is_fused_or_missing(
@@ -593,10 +622,16 @@ def analyze_layer_sensitivity(
     work_dir: str | Path,
     *,
     max_probe_batches: int = 8,
+    ranking_metric: str = "cosine",
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Scores per-tensor drift and returns `(ranked_rows, diagnostics)` with node mappings."""
     if max_probe_batches < 1:
         raise ValueError(f"max_probe_batches must be >= 1, got {max_probe_batches}")
+    metric_key = ranking_metric.lower()
+    if metric_key not in {"cosine", "mse", "nmse", "sqnr"}:
+        raise ValueError(
+            f"Unsupported ranking_metric '{ranking_metric}'. Choose from: cosine, mse, nmse, sqnr."
+        )
     fp32_path = Path(fp32_model_path)
     quant_path = Path(quant_model_path)
 
@@ -671,7 +706,7 @@ def analyze_layer_sensitivity(
         fp32_input_names = {i.name for i in fp32_sess.get_inputs()}
         quant_input_names = {i.name for i in quant_sess.get_inputs()}
 
-        accum: dict[tuple[str, str, str], list[tuple[float, float]]] = {
+        accum: dict[tuple[str, str, str], list[dict[str, float]]] = {
             pair: [] for pair in pairs_spec
         }
         pair_issues: dict[tuple[str, str, str], list[tuple[int, str]]] = defaultdict(list)
@@ -695,13 +730,13 @@ def analyze_layer_sensitivity(
                 ):
                     pair_issues[pair].append((batch_idx, "dtype_mismatch"))
                     continue
-                drift, mse = _pair_drift_metrics(a, b)
-                if not (np.isfinite(drift) and np.isfinite(mse)):
+                metrics = _pair_metrics(a, b)
+                if not all(np.isfinite(v) for v in metrics.values()):
                     pair_issues[pair].append((batch_idx, "non_finite"))
                     continue
-                accum[pair].append((drift, mse))
+                accum[pair].append(metrics)
 
-        raw_ranked: list[tuple[float, float, dict[str, Any]]] = []
+        raw_ranked: list[tuple[tuple[float, float], dict[str, Any]]] = []
         skipped_pairs: list[dict[str, Any]] = []
         partial_batch_issues: list[dict[str, Any]] = []
         for pair, samples in accum.items():
@@ -740,16 +775,16 @@ def analyze_layer_sensitivity(
                     len(samples),
                     total_probe_batches,
                 )
-            mean_drift = float(np.mean([s[0] for s in samples]))
-            mean_mse = float(np.mean([s[1] for s in samples]))
-            if mean_drift == 0.0:
-                mean_drift = 0.0
-            if mean_mse == 0.0:
-                mean_mse = 0.0
+            mean_metrics = {
+                k: (0.0 if float(np.mean([s[k] for s in samples])) == 0.0 else float(np.mean([s[k] for s in samples])))
+                for k in ("cosine_drift", "mse", "nmse", "sqnr_db")
+            }
             row = {
                 "tensor": f_name,
-                "cosine_drift": round(mean_drift, 6),
-                "mse": round(mean_mse, 6),
+                "cosine_drift": 0.0 if round(mean_metrics["cosine_drift"], 6) == 0.0 else round(mean_metrics["cosine_drift"], 6),
+                "mse": 0.0 if round(mean_metrics["mse"], 6) == 0.0 else round(mean_metrics["mse"], 6),
+                "nmse": 0.0 if round(mean_metrics["nmse"], 6) == 0.0 else round(mean_metrics["nmse"], 6),
+                "sqnr_db": round(mean_metrics["sqnr_db"], 3),
                 "quant_tensor": q_name,
                 "match_source": match_source,
                 "producer_node": fp32_topo["producers"].get(f_name),
@@ -757,17 +792,16 @@ def analyze_layer_sensitivity(
                 "quant_producer_node": quant_topo["producers"].get(q_name),
                 "quant_consumer_nodes": quant_topo["consumers"].get(q_name, []),
             }
-            if row["cosine_drift"] == 0.0:
-                row["cosine_drift"] = 0.0
-            raw_ranked.append((mean_drift, mean_mse, row))
+            raw_ranked.append((_ranking_sort_key(mean_metrics, metric_key), row))
 
-        raw_ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
-        ranked = [item[2] for item in raw_ranked]
+        raw_ranked.sort(key=lambda item: item[0], reverse=True)
+        ranked = [item[1] for item in raw_ranked]
         diagnostics["skipped_pairs"] = skipped_pairs
         diagnostics["partial_batch_issues"] = partial_batch_issues
         diagnostics["summary"]["scored_tensors"] = len(ranked)
         diagnostics["summary"]["skipped_pair_count"] = len(skipped_pairs)
         diagnostics["summary"]["partial_batch_issue_count"] = len(partial_batch_issues)
+        diagnostics["summary"]["ranking_metric"] = metric_key
         return ranked, diagnostics
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
@@ -780,7 +814,7 @@ def compute_output_drift(
     *,
     max_probe_batches: int = 8,
 ) -> dict[str, Any]:
-    """Computes drift on graph outputs only without augmenting intermediate tensors."""
+    """Computes drift on graph outputs only, including box/class breakdown for YOLO-style outputs."""
     if max_probe_batches < 1:
         raise ValueError(f"max_probe_batches must be >= 1, got {max_probe_batches}")
     if not batches:
@@ -804,7 +838,10 @@ def compute_output_drift(
     quant_in_names = {i.name for i in quant_sess.get_inputs()}
     probe_batches = batches[: min(len(batches), max_probe_batches)]
 
-    accum: dict[str, list[tuple[float, float]]] = {name: [] for name in shared}
+    accum: dict[str, list[dict[str, float]]] = {name: [] for name in shared}
+    head_accum: dict[str, dict[str, list[dict[str, float]]]] = {
+        name: {"box": [], "class": []} for name in shared
+    }
     skipped: list[dict[str, Any]] = []
     for batch_idx, feed in enumerate(probe_batches):
         fp32_feed = {k: v for k, v in feed.items() if k in fp32_in_names}
@@ -819,25 +856,154 @@ def compute_output_drift(
             if not (np.issubdtype(a.dtype, np.number) and np.issubdtype(b.dtype, np.number)):
                 skipped.append({"output": name, "batch_idx": batch_idx, "reason": "dtype_mismatch"})
                 continue
-            drift, mse = _pair_drift_metrics(a, b)
-            if not (np.isfinite(drift) and np.isfinite(mse)):
+            metrics = _pair_metrics(a, b)
+            if not all(np.isfinite(v) for v in metrics.values()):
                 skipped.append({"output": name, "batch_idx": batch_idx, "reason": "non_finite"})
                 continue
-            accum[name].append((drift, mse))
+            accum[name].append(metrics)
+            # Separate YOLO-style (B, 4+C, N) detection heads into box vs class channels.
+            if a.ndim == 3 and a.shape[1] > 4 and a.shape[2] >= a.shape[1]:
+                box_m = _pair_metrics(a[:, :4, :], b[:, :4, :])
+                cls_m = _pair_metrics(a[:, 4:, :], b[:, 4:, :])
+                if all(np.isfinite(v) for v in box_m.values()) and all(np.isfinite(v) for v in cls_m.values()):
+                    head_accum[name]["box"].append(box_m)
+                    head_accum[name]["class"].append(cls_m)
 
-    outputs: dict[str, dict[str, float]] = {}
+    def _avg_metrics(samples: list[dict[str, float]]) -> dict[str, float]:
+        return {
+            "cosine_drift": round(float(np.mean([s["cosine_drift"] for s in samples])), 6),
+            "mse": round(float(np.mean([s["mse"] for s in samples])), 6),
+            "nmse": round(float(np.mean([s["nmse"] for s in samples])), 6),
+            "sqnr_db": round(float(np.mean([s["sqnr_db"] for s in samples])), 3),
+        }
+
+    outputs: dict[str, dict[str, Any]] = {}
     for name, samples in accum.items():
         if not samples:
             continue
-        outputs[name] = {
-            "cosine_drift": round(float(np.mean([s[0] for s in samples])), 6),
-            "mse": round(float(np.mean([s[1] for s in samples])), 6),
-        }
+        entry: dict[str, Any] = _avg_metrics(samples)
+        box_samples = head_accum[name]["box"]
+        cls_samples = head_accum[name]["class"]
+        if box_samples and cls_samples:
+            box_avg = _avg_metrics(box_samples)
+            cls_avg = _avg_metrics(cls_samples)
+            raw_comp = 0.5 * float(np.mean([s["nmse"] for s in box_samples])) + 0.5 * float(
+                np.mean([s["nmse"] for s in cls_samples])
+            )
+            entry["head_breakdown"] = {
+                "box": box_avg,
+                "class": cls_avg,
+                "composite_score": round(raw_comp, 6),
+            }
+        else:
+            entry["composite_score"] = entry["nmse"]
+        outputs[name] = entry
     return {
         "outputs": outputs,
         "probe_batches": len(probe_batches),
         "skipped": skipped,
     }
+
+
+def _output_composite_score(drift_result: dict[str, Any]) -> tuple[float, float]:
+    """Extracts mean (composite_score, mse) across shared graph outputs."""
+    outs = drift_result.get("outputs", {})
+    if not outs:
+        return (float("inf"), float("inf"))
+    comps = []
+    mses = []
+    for entry in outs.values():
+        if "head_breakdown" in entry:
+            comps.append(float(entry["head_breakdown"]["composite_score"]))
+        else:
+            comps.append(float(entry.get("composite_score", entry.get("nmse", entry.get("mse", 0.0)))))
+        mses.append(float(entry.get("mse", 0.0)))
+    return (float(np.mean(comps)), float(np.mean(mses)))
+
+
+def score_marginal_sensitivity(
+    fp32_model_path: str | Path,
+    candidate_nodes: list[str],
+    batches: list[dict[str, np.ndarray]],
+    work_dir: str | Path,
+    *,
+    base_excluded_nodes: list[str] | None = None,
+    calibration_cache_path: str | Path | None = None,
+    per_channel: bool = False,
+    calibrate_method: Any = None,
+    max_probe_batches: int = 4,
+) -> list[dict[str, Any]]:
+    """Stage-2 leave-1-out marginal sensitivity: ranks candidates by actual output drift reduction."""
+    from onnxruntime.quantization import CalibrationMethod, QuantFormat, QuantType, quantize_static
+
+    from qaas.quant.calib import DictCalibrationDataReader
+
+    if calibrate_method is None:
+        calibrate_method = CalibrationMethod.MinMax
+    if not candidate_nodes or not batches:
+        return []
+
+    base_excl = list(dict.fromkeys(base_excluded_nodes or []))
+    tmp_dir = Path(work_dir) / "_marginal_tmp"
+    shutil.rmtree(tmp_dir, ignore_errors=True)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        cache_arg = str(calibration_cache_path) if calibration_cache_path else None
+        base_path = tmp_dir / "base.onnx"
+        quantize_static(
+            model_input=str(fp32_model_path),
+            model_output=str(base_path),
+            calibration_data_reader=DictCalibrationDataReader(batches),
+            quant_format=QuantFormat.QDQ,
+            activation_type=QuantType.QUInt8,
+            weight_type=QuantType.QInt8,
+            per_channel=per_channel,
+            calibrate_method=calibrate_method,
+            calibration_cache_path=cache_arg,
+            nodes_to_exclude=base_excl,
+        )
+        base_drift = compute_output_drift(
+            fp32_model_path, base_path, batches, max_probe_batches=max_probe_batches
+        )
+        base_comp, base_mse = _output_composite_score(base_drift)
+
+        results: list[dict[str, Any]] = []
+        for idx, node_name in enumerate(candidate_nodes):
+            if node_name in base_excl:
+                continue
+            cand_path = tmp_dir / f"cand_{idx}.onnx"
+            quantize_static(
+                model_input=str(fp32_model_path),
+                model_output=str(cand_path),
+                calibration_data_reader=DictCalibrationDataReader(batches),
+                quant_format=QuantFormat.QDQ,
+                activation_type=QuantType.QUInt8,
+                weight_type=QuantType.QInt8,
+                per_channel=per_channel,
+                calibrate_method=calibrate_method,
+                calibration_cache_path=cache_arg,
+                nodes_to_exclude=base_excl + [node_name],
+            )
+            cand_drift = compute_output_drift(
+                fp32_model_path, cand_path, batches, max_probe_batches=max_probe_batches
+            )
+            cand_comp, cand_mse = _output_composite_score(cand_drift)
+            cand_path.unlink(missing_ok=True)
+            results.append(
+                {
+                    "node": node_name,
+                    "base_composite": round(base_comp, 6),
+                    "candidate_composite": round(cand_comp, 6),
+                    "delta_composite": round(base_comp - cand_comp, 6),
+                    "base_mse": round(base_mse, 6),
+                    "candidate_mse": round(cand_mse, 6),
+                    "delta_mse": round(base_mse - cand_mse, 6),
+                }
+            )
+        results.sort(key=lambda r: (r["delta_composite"], r["delta_mse"]), reverse=True)
+        return results
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def score_layer_sensitivity(
@@ -847,13 +1013,15 @@ def score_layer_sensitivity(
     work_dir: str | Path,
     *,
     max_probe_batches: int = 8,
+    ranking_metric: str = "cosine",
 ) -> list[dict[str, Any]]:
-    """Computes per-tensor cosine drift and MSE between FP32 and quantized ONNX runs."""
+    """Computes per-tensor cosine drift, MSE, NMSE, and SQNR between FP32 and quantized ONNX runs."""
     ranked, _ = analyze_layer_sensitivity(
         fp32_model_path,
         quant_model_path,
         batches,
         work_dir,
         max_probe_batches=max_probe_batches,
+        ranking_metric=ranking_metric,
     )
     return ranked

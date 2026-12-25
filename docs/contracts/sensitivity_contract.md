@@ -1,11 +1,13 @@
 # Sensitivity Analyzer Contract
 
 - **Entry points:**
-  - `score_layer_sensitivity(fp32_model_path, quant_model_path, batches, work_dir, *, max_probe_batches=8) -> list[dict[str, Any]]` (backwards-compatible wrapper returning ranked rows only).
-  - `analyze_layer_sensitivity(fp32_model_path, quant_model_path, batches, work_dir, *, max_probe_batches=8) -> tuple[list[dict[str, Any]], dict[str, Any]]` returning `(ranked_rows, diagnostics)`.
-  - `compute_output_drift(fp32_model_path, quant_model_path, batches, *, max_probe_batches=8) -> dict[str, Any]` (lightweight graph-output-only drift helper for post-export verification).
-- **Return shape:** List of dicts sorted by unrounded `(cosine_drift, mse)` descending (rounded to 6 decimals when serialized).
+  - `score_layer_sensitivity(fp32_model_path, quant_model_path, batches, work_dir, *, max_probe_batches=8, ranking_metric="cosine") -> list[dict[str, Any]]` (backwards-compatible wrapper returning ranked rows only).
+  - `analyze_layer_sensitivity(fp32_model_path, quant_model_path, batches, work_dir, *, max_probe_batches=8, ranking_metric="cosine") -> tuple[list[dict[str, Any]], dict[str, Any]]` returning `(ranked_rows, diagnostics)`.
+  - `compute_output_drift(fp32_model_path, quant_model_path, batches, *, max_probe_batches=8) -> dict[str, Any]` (lightweight graph-output-only drift helper with `nmse`, `sqnr_db`, and optional YOLO `head_breakdown` for `box` vs `class` channels).
+  - `score_marginal_sensitivity(fp32_model_path, candidate_nodes, batches, *, base_excluded_nodes=None, calibration_cache_path=None, per_channel=False, calibrate_method=..., max_probe_batches=4, work_dir=...) -> list[dict[str, Any]]` (Stage-2 leave-1-out marginal output impact scorer).
+- **Return shape:** List of dicts sorted by unrounded `ranking_metric` (`cosine` | `mse` | `nmse` | `sqnr`, descending error / ascending `sqnr_db`), rounded to 6 decimals when serialized.
 - **Required row keys:** `tensor`, `cosine_drift`, `mse`
+- **Additive numeric row keys:** `nmse` (`mse / (var(fp32) + 1e-12)`), `sqnr_db` (`10 * log10((mean(fp32^2) + 1e-12) / (mse + 1e-12))`, `100.0` for exact matches).
 - **Optional row provenance keys:**
   - `quant_tensor`: matched quantized tensor name
   - `match_source`: `exact` | `dq_trace` | `linear_positional`

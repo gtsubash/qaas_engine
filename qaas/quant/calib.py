@@ -11,11 +11,40 @@ from PIL import Image, UnidentifiedImageError
 logger = logging.getLogger(__name__)
 
 
+def letterbox_rgb(
+    img: Image.Image,
+    target_w: int,
+    target_h: int,
+    pad_value: int = 114,
+) -> tuple[np.ndarray, float, tuple[float, float]]:
+    """Resizes RGB image preserving aspect ratio and pads symmetrically to (target_h, target_w).
+
+    Returns `(hwc_float32_0_1, scale, (pad_x, pad_y))` matching standard YOLO inference preprocessing.
+    """
+    rgb = img.convert("RGB")
+    src_w, src_h = rgb.size
+    if src_w <= 0 or src_h <= 0:
+        raise ValueError(f"Invalid image dimensions: {rgb.size}")
+    scale = min(target_w / src_w, target_h / src_h)
+    new_w = max(1, int(round(src_w * scale)))
+    new_h = max(1, int(round(src_h * scale)))
+    resized = rgb.resize((new_w, new_h), Image.BILINEAR)
+
+    canvas = np.full((target_h, target_w, 3), pad_value, dtype=np.uint8)
+    pad_x = (target_w - new_w) // 2
+    pad_y = (target_h - new_h) // 2
+    canvas[pad_y : pad_y + new_h, pad_x : pad_x + new_w, :] = np.asarray(resized, dtype=np.uint8)
+    arr = canvas.astype(np.float32) / 255.0
+    return arr, float(scale), (float(pad_x), float(pad_y))
+
+
 def load_calib_batches_with_meta(
     calib_dir: str | Path,
     input_name: str,
     shape: tuple[int, ...],
     max_samples: int = 64,
+    *,
+    letterbox: bool = False,
 ) -> tuple[list[dict[str, np.ndarray]], dict[str, Any]]:
     """Loads images from calib_dir into NCHW float32 batches and returns calibration metadata.
 
@@ -50,8 +79,11 @@ def load_calib_batches_with_meta(
     for file_path in files:
         try:
             with Image.open(file_path) as img:
-                rgb = img.convert("RGB").resize((width, height))
-                arr = np.asarray(rgb, dtype=np.float32) / 255.0
+                if letterbox:
+                    arr, _, _ = letterbox_rgb(img, width, height)
+                else:
+                    rgb = img.convert("RGB").resize((width, height))
+                    arr = np.asarray(rgb, dtype=np.float32) / 255.0
                 if channels == 1:
                     arr = arr.mean(axis=2, keepdims=True)
                 chw = np.transpose(arr, (2, 0, 1))[None, ...]
@@ -62,8 +94,10 @@ def load_calib_batches_with_meta(
 
     if batches:
         source = "real"
+        preprocessing = "letterbox_rgb_0_1" if letterbox else "stretch_rgb_0_1"
     else:
         source = "synthetic"
+        preprocessing = "uniform_random_0_1"
         rng = np.random.default_rng(42)
         logger.warning(
             "No readable calibration images found in %s; falling back to %d synthetic random frames.",
@@ -79,7 +113,8 @@ def load_calib_batches_with_meta(
         "sample_count": len(batches),
         "calib_dir": str(root),
         "skipped_files": skipped_files,
-        "preprocessing": "stretch_rgb_0_1" if source == "real" else "uniform_random_0_1",
+        "preprocessing": preprocessing,
+        "letterbox": letterbox,
         "shape": [1, channels, height, width],
     }
     return batches, metadata
@@ -90,9 +125,13 @@ def load_calib_batches(
     input_name: str,
     shape: tuple[int, ...],
     max_samples: int = 64,
+    *,
+    letterbox: bool = False,
 ) -> list[dict[str, np.ndarray]]:
     """Loads images from calib_dir into NCHW float32 batches; falls back to synthetic frames if empty."""
-    batches, _ = load_calib_batches_with_meta(calib_dir, input_name, shape, max_samples=max_samples)
+    batches, _ = load_calib_batches_with_meta(
+        calib_dir, input_name, shape, max_samples=max_samples, letterbox=letterbox
+    )
     return batches
 
 

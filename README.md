@@ -1,15 +1,17 @@
 # qaas_engine
 
-Hardware-agnostic **Quantization-as-a-Service (QaaS)** engine for ONNX graph inspection, CPU ONNX Runtime QDQ sensitivity profiling, fusion-safe mixed-precision policy generation, latency benchmarking, and diff reporting—with an isolated subprocess IPC boundary for downstream Hailo DFC compilation.
+Hardware-agnostic **Quantization-as-a-Service (QaaS)** engine for ONNX graph inspection, CPU ONNX Runtime QDQ sensitivity profiling, fusion-safe mixed-precision policy generation, two-stage PTQ + marginal QDQ optimization, COCO mAP evaluation, latency benchmarking, and diff reporting—with an isolated subprocess IPC boundary for downstream Hailo DFC compilation.
 
 ## Key Features
 
 - **ONNX Graph Analysis (`qaas analyze`):** Inspects IR version, opsets, initializer weight size, input shapes/dynamic axes, top ops, and risky ops (`Einsum`, `GridSample`, `NonMaxSuppression`, `Loop`, `If`, `ScatterND`, `Resize`).
-- **Topology-Safe QDQ Sensitivity Profiling:** Scores intermediate activations in single-pass `float64` cosine drift & MSE on CPU ONNX Runtime (`ORT_DISABLE_ALL`), tracing transparently across `QuantizeLinear`/`DequantizeLinear` with 3-tier matching (`exact` → `dq_trace` → `linear_positional`, explicitly blocked on non-linear/multi-branch graphs like `yolo11n.onnx`).
-- **Fusion-Safe Mixed-Precision Policy:** Defaults to `quant_producer` resolution so fused activations (e.g., `Relu` fused into `Conv`) exclude the compute op instead of breaking fusion, with optional `exclude_op_types` filtering and `top_k_exclude <= 0` handling.
-- **Deterministic Calibration Sampling:** Builds stratified `(brightness, density)` × COCO category calibration sets with 64-bit dHash deduplication, post-copy `PIL.Image.verify()`, and SHA-256 manifests (`scripts/sample_calib.py`).
-- **Thread-Pinned WSL2 Benchmarking & Diff Reports:** Reports `min`/`mean`/`std`/`p50`/`p95`/`p99`/`iqr`, artifact sizes, calibration provenance, sensitivity diagnostics summary, and end-to-end `output` drift comparison (`INT8 PTQ` vs `MIXED_QDQ`).
-- **Isolated Hailo DFC Bridge:** Keeps `qaas/quant/sensitivity.py`, `policy.py`, `report/schema.py`, and `cli.py` free of Hailo/NPU dependencies; compiler invocations go through `qaas/backends/hailo_adapter.py` under a versioned IPC contract.
+- **Topology-Safe QDQ Sensitivity Profiling:** Scores intermediate activations in single-pass `float64` (`cosine_drift`, `mse`, `nmse`, `sqnr_db`) on CPU ONNX Runtime (`ORT_DISABLE_ALL`), tracing transparently across `QuantizeLinear`/`DequantizeLinear` with 3-tier matching (`exact` → `dq_trace` → `linear_positional`, blocked on non-linear graphs like `yolo11n.onnx`) and YOLO `head_breakdown` (`box` vs `class` channels).
+- **Fusion-Safe Mixed-Precision Policy:** Defaults to `quant_producer` resolution so fused activations (e.g., `Relu` fused into `Conv`) exclude the compute op instead of breaking fusion, with metric-aware sorting (`--ranking-metric`), `--min-mse`, `--exclude-op-types`, `--prefer-fp32-producer`, and `--exclude-head-tail` (keeps detected post-`Conv` YOLO decode tail nodes in FP32).
+- **Two-Stage QDQ Optimizer (`qaas optimize`):** Sweeps 5 PTQ recipes (`MinMax` per-tensor/per-channel/head-FP32, `Entropy` per-channel, `Percentile` per-channel), selects a Stage-1 candidate pool via cumulative sensitivity, and runs a greedy leave-1-out marginal loop (`score_marginal_sensitivity`) with revert-on-regression.
+- **Deterministic Calibration & Letterbox Preprocessing:** Builds stratified `(brightness, density)` × COCO category calibration sets with 64-bit dHash deduplication, post-copy `PIL.Image.verify()`, and SHA-256 manifests (`scripts/sample_calib.py`), with optional aspect-preserving `--letterbox` preprocessing (`qaas/quant/calib.py`).
+- **Pure-NumPy COCO Evaluation:** Evaluates held-out COCO `val2017` `mAP50` / `mAP50-95` across multiple ONNX variants (`scripts/eval_coco_map.py`) while strictly excluding calibration `image_id` entries from `--exclude-manifest`.
+- **Thread-Pinned WSL2 Benchmarking & Diff Reports:** Reports `min`/`mean`/`std`/`p50`/`p95`/`p99`/`iqr`, artifact sizes, calibration provenance, diagnostics summary, and end-to-end output drift (`cosine_drift`, `mse`, `nmse`, `sqnr_db`, `[box]`/`[class]`).
+- **Isolated Hailo DFC Bridge:** Keeps `qaas/quant/`, `qaas/report/`, and `qaas/cli.py` free of Hailo/NPU dependencies; compiler invocations go through `qaas/backends/hailo_adapter.py` under a versioned IPC contract.
 
 ---
 
@@ -18,7 +20,7 @@ Hardware-agnostic **Quantization-as-a-Service (QaaS)** engine for ONNX graph ins
 ```mermaid
 flowchart LR
     A["FP32 ONNX Model"] --> B["analyze_onnx\n(graph_info.py)"]
-    B --> C["load_calib_batches_with_meta\n(calib.py)"]
+    B --> C["load_calib_batches_with_meta\n(calib.py, stretch or letterbox)"]
     C --> D["quantize_static\n(INT8 QDQ + calibration.cache)"]
     D --> E["model_int8.onnx"]
     A --> F["analyze_layer_sensitivity\n(sensitivity.py, ORT_DISABLE_ALL)"]
@@ -30,7 +32,7 @@ flowchart LR
     I --> J["quantize_static\n(nodes_to_exclude + reuse cache)"]
     C --> J
     J --> K["model_mixed.onnx"]
-    E --> L["compute_output_drift\n(sensitivity.py)"]
+    E --> L["compute_output_drift\n(nmse, sqnr_db, head_breakdown)"]
     K --> L
     A --> M["OrtRunner.benchmark\n(ort_runner.py)"]
     E --> M
@@ -41,6 +43,13 @@ flowchart LR
     L --> N
     M --> N
     N --> O["report.json + report.md"]
+
+    C --> OPT["optimize_qdq_model\n(optimizer.py: 5-recipe sweep\n+ score_marginal_sensitivity)"]
+    A --> OPT
+    OPT --> OPT_OUT["model_best.onnx + policy_best.json\n+ sweep_results.json + optimization_report.md"]
+
+    K -.-> EV["eval_coco_map.py\n(held-out val2017 mAP)"]
+    OPT_OUT -.-> EV
     E -. "IPC contract v1.0" .-> P["hailo_adapter.py\n(subprocess bridge)"]
 ```
 
@@ -51,12 +60,13 @@ flowchart LR
 ```text
 qaas_engine/
 ├── qaas/
-│   ├── cli.py                  # Typer CLI: `qaas analyze`, `qaas run`
+│   ├── cli.py                  # Typer CLI: `qaas analyze`, `qaas run`, `qaas optimize`
 │   ├── analyzer/graph_info.py  # ONNX checker, opset/shape/risky-op summary
 │   ├── quant/
-│   │   ├── calib.py            # Calibration loader + metadata & synthetic fallback
-│   │   ├── sensitivity.py      # QDQ tracing, topology mapping, drift & diagnostics
-│   │   └── policy.py           # Fusion-safe mixed-precision exclusion policy
+│   │   ├── calib.py            # Calibration loader, letterbox_rgb & synthetic fallback
+│   │   ├── sensitivity.py      # QDQ tracing, topology, nmse/sqnr, head breakdown, marginal scorer
+│   │   ├── policy.py           # Fusion-safe policy, head-tail detection & metric filtering
+│   │   └── optimizer.py        # PTQ recipe sweep + greedy marginal mixed-precision loop
 │   ├── backends/
 │   │   ├── base.py             # TargetBackend protocol & BenchmarkResult schema
 │   │   ├── ort_runner.py       # Thread-pinned CPU ORT latency benchmarking
@@ -64,18 +74,21 @@ qaas_engine/
 │   └── report/schema.py        # report.json (schema 0.2) & report.md writer
 ├── scripts/
 │   ├── sample_calib.py         # Stratified COCO/local calibration sampler
+│   ├── eval_coco_map.py        # Pure-NumPy held-out COCO val2017 mAP evaluator
 │   └── agy_sensitivity.sh      # Sensitivity verification / workflow helper
 ├── tests/
 │   ├── test_sensitivity_mapping.py
-│   └── test_hardening.py
+│   ├── test_hardening.py
+│   └── test_qdq_phases.py
 ├── docs/
+│   ├── design.md               # Living technical design document
 │   ├── contracts/
 │   │   ├── sensitivity_contract.md
 │   │   └── hailo_worker_contract.md
 │   └── reports/
 │       ├── architecture_review.md
 │       └── implementation_plan.md
-├── models/                     # chain_conv.onnx tracked; other *.onnx gitignored
+├── models/                     # chain_conv.onnx, yolov8n.onnx, yolo11n.onnx, manifest.json tracked
 ├── calib_imgs/                 # Local calibration images (gitignored)
 ├── runs/                       # Run artifacts & manifests (gitignored)
 └── pyproject.toml
@@ -122,12 +135,14 @@ Outputs `calib_imgs/`, `runs/calib/calib_manifest.json`, and `runs/calib/calib_s
 .venv/bin/qaas analyze models/yolo11n.onnx
 ```
 
-### 3. Run Full Quantization, Sensitivity Profiling & Diff Report
+### 3. Run Quantization, Sensitivity Profiling & Diff Report
 
 ```bash
 .venv/bin/qaas run models/yolo11n.onnx calib_imgs \
   --out-dir runs/yolo11n_real \
   --samples 64 \
+  --letterbox \
+  --ranking-metric nmse \
   --max-probe-batches 8 \
   --top-k-exclude 10 \
   --runs 50 \
@@ -137,9 +152,37 @@ Outputs `calib_imgs/`, `runs/calib/calib_manifest.json`, and `runs/calib/calib_s
 
 If `calib_imgs/` is empty or missing, `qaas run` logs an explicit warning and falls back to synthetic uniform `[0, 1)` frames marked `"calibration_source": "synthetic"` in `report.json`.
 
+### 4. Optimize PTQ Recipe & Mixed-Precision Policy
+
+```bash
+.venv/bin/qaas optimize models/yolov8n.onnx calib_imgs \
+  --out-dir runs/yolov8n_opt \
+  --samples 64 \
+  --letterbox \
+  --ranking-metric nmse \
+  --candidate-pool 10 \
+  --max-exclude 5 \
+  --runs 50 \
+  --warmup 10 \
+  --threads 4
+```
+
+### 5. Evaluate Held-Out COCO `val2017` mAP
+
+```bash
+.venv/bin/python scripts/eval_coco_map.py \
+  --models models/yolov8n.onnx runs/yolov8n_opt/model_best.onnx \
+  --images-dir ~/datasets/coco2017/val2017 \
+  --annotations ~/datasets/coco2017/annotations/instances_val2017.json \
+  --exclude-manifest runs/calib/calib_manifest.json \
+  --threads 4
+```
+
 ---
 
-## CLI Reference (`qaas run`)
+## CLI Reference
+
+### `qaas run`
 
 | Option | Default | Description |
 |---|---:|---|
@@ -153,35 +196,72 @@ If `calib_imgs/` is empty or missing, `qaas run` logs an explicit warning and fa
 | `--per-channel` | `False` | Enable per-channel weight quantization |
 | `--calibrate-method` | `MinMax` | `MinMax`, `Entropy`, `Percentile`, or `Distribution` |
 | `--max-probe-batches` | `8` | Max batches evaluated during sensitivity & output drift scoring |
+| `--letterbox` | `False` | Use aspect-preserving YOLO letterbox preprocessing |
+| `--ranking-metric` | `cosine` | Sensitivity ranking metric: `cosine`, `mse`, `nmse`, or `sqnr` |
+| `--min-mse` | `0.0` | Ignore rows below this MSE when excluding nodes |
+| `--exclude-op-types` | `""` | Comma-separated op-type allowlist for exclusions (e.g. `Conv,MatMul`) |
+| `--prefer-fp32-producer` | `False` | Exclude FP32 `producer_node` instead of QDQ-transparent `quant_producer_node` |
+| `--exclude-head-tail` | `False` | Keep detected post-`Conv` decode tail nodes in FP32 |
+
+### `qaas optimize`
+
+| Option | Default | Description |
+|---|---:|---|
+| `--out-dir` | `runs/opt` | Output directory for best model, policy, sweep JSON, and report |
+| `--samples` | `64` | Number of calibration samples (`>= 1`) |
+| `--imgsz` | `640` | Fallback spatial size for dynamic inputs |
+| `--letterbox` | `True` | Use aspect-preserving YOLO letterbox preprocessing |
+| `--max-probe-batches` | `8` | Max batches used for drift scoring |
+| `--candidate-pool` | `10` | Stage-1 candidate nodes passed to marginal scoring |
+| `--max-exclude` | `5` | Max greedy marginal exclusions |
+| `--min-improvement` | `1e-5` | Minimum composite drift improvement required to accept a node |
+| `--target-composite` | `0.0` | Early-stop composite drift target |
+| `--ranking-metric` | `nmse` | Stage-1 metric: `cosine`, `mse`, `nmse`, or `sqnr` |
+| `--exclude-op-types` | `""` | Comma-separated op-type allowlist for candidates |
+| `--runs` | `50` | Benchmark iterations for FP32 vs. best model |
+| `--warmup` | `10` | Warmup iterations for benchmarking |
+| `--threads` | `4` | ORT `intra_op_num_threads` (`0` = ORT default) |
 
 ---
 
 ## Output Artifacts
 
-Each `qaas run` writes these files into `--out-dir`:
+### `qaas run`
 
 | File | Description |
 |---|---|
 | `calibration.cache` | ORT calibration cache reused across both `quantize_static` calls |
 | `model_int8.onnx` | Full INT8 QDQ PTQ model (`QUInt8` activations, `QInt8` weights) |
-| `sensitivity_rows.json` | Full ranked list of scored tensors with producer/consumer & QDQ provenance |
+| `sensitivity_rows.json` | Full ranked list of scored tensors with metrics and producer/consumer provenance |
 | `sensitivity_diagnostics.json` | Topology flags, matched/unmapped/skipped/`partial_batch_issues`, ignored tensor groups |
 | `policy.json` | `exclusion_strategy`, `excluded_nodes`, and `top_sensitive_tensors` |
 | `model_mixed.onnx` | Re-quantized QDQ model excluding `policy["excluded_nodes"]` |
 | `report.json` | Schema `0.2` machine-readable report (graph, benchmarks, diagnostics summary, drift, calibration, runtime) |
-| `report.md` | Human-readable summary report with latency, output drift, and top sensitive tensors tables |
+| `report.md` | Human-readable summary report with latency, output drift (`NMSE`/`SQNR`/head breakdown), and top tensors |
+
+### `qaas optimize`
+
+| File | Description |
+|---|---|
+| `model_best.onnx` | Best QDQ model across the PTQ sweep and accepted greedy marginal exclusions |
+| `policy_best.json` | Winning recipe metadata, final `excluded_nodes`, `head_tail_detected`, and `stop_reason` |
+| `sensitivity_rows.json` | Stage-1 cumulative sensitivity rows computed on the winning PTQ recipe |
+| `sensitivity_diagnostics.json` | Stage-1 topology & matching diagnostics |
+| `sweep_results.json` | Full sweep entries, candidate pool, greedy iteration log, calibration, and benchmark stats |
+| `optimization_report.md` | Human-readable summary table of outer sweep recipes and inner greedy loop decisions |
 
 ---
 
 ## Verified Baseline Results (CPU ORT `1.32.0`)
 
-| Run | Calibration | Threads | FP32 `p50 / p99` (ms) | INT8 `p50 / p99` (ms) | Mixed `p50 / p99` (ms) | Sizes FP32 / INT8 / Mixed (MB) | Matched / Scored | `output` Drift (INT8 → Mixed) |
-|---|---|---:|---:|---:|---:|---|---:|---|
-| `runs/smoke` | 32 synthetic | auto | 0.086 / 0.343 | 0.103 / 0.443 | 0.132 / 0.178 | 0.002 / 0.001 / 0.001 | 1 / 1 | `1e-06` → `1e-06` |
-| `runs/chain` | 32 synthetic | auto | 0.308 / 4.358 | 0.199 / 0.281 | 0.181 / 0.295 | 0.011 / 0.004 / 0.011 | 2 / 2 | `0.000173` → `0.0` |
-| `runs/yolo11n_real` | 64 real COCO `val2017` | 4 | 77.175 / 105.291 | 63.262 / 79.168 | 54.379 / 78.707 | 10.244 / 2.983 / 3.121 | **331 / 331** | `0.001212` → `0.00121` |
+| Run | Calibration | Threads | FP32 `p50 / p99` (ms) | INT8 `p50 / p99` (ms) | Mixed `p50 / p99` (ms) | Sizes FP32 / INT8 / Mixed (MB) | `output` Drift (INT8 → Mixed) |
+|---|---|---:|---:|---:|---:|---|---|
+| `runs/smoke` | 32 synthetic | auto | 0.086 / 0.343 | 0.103 / 0.443 | 0.132 / 0.178 | 0.002 / 0.001 / 0.001 | `1e-06` → `1e-06` |
+| `runs/chain` | 32 synthetic | auto | 0.308 / 4.358 | 0.199 / 0.281 | 0.181 / 0.295 | 0.011 / 0.004 / 0.011 | `0.000173` → `0.0` |
+| `runs/yolo11n_real` | 64 real COCO (`stretch_rgb_0_1`) | 4 | 77.175 / 105.291 | 63.262 / 79.168 | 54.379 / 78.707 | 10.244 / 2.983 / 3.121 | `0.001212` → `0.00121` (MSE `8.568345` → `8.552416`) |
+| `runs/yolov8n_real` | 64 real COCO (`stretch_rgb_0_1`) | 4 | 110.388 / 124.577 | 65.959 / 92.391 | 62.441 / 83.923 | 12.23 / 3.434 / 3.604 | `0.000776` → `0.000803` (MSE `5.518684` → `5.718114`) |
 
-`runs/yolo11n_real` completed in **57.03s** wall clock (~**2.08 GB** peak RSS) with `0` unmapped, `0` skipped, and `0` partial-batch issues (`330 dq_trace` + `1 exact`).
+> Note: `runs/yolo11n_real` and `runs/yolov8n_real` predate `--letterbox`, `nmse`/`sqnr_db`, `--exclude-head-tail`, and `qaas optimize`.
 
 ---
 
@@ -201,18 +281,20 @@ Hailo Dataflow Compiler (DFC) dependencies live in a separate Python environment
 ```bash
 .venv/bin/python -m py_compile \
   qaas/quant/sensitivity.py qaas/quant/policy.py qaas/quant/calib.py \
-  qaas/report/schema.py qaas/backends/base.py qaas/backends/ort_runner.py \
-  qaas/backends/hailo_adapter.py qaas/cli.py scripts/sample_calib.py
+  qaas/quant/optimizer.py qaas/report/schema.py qaas/backends/base.py \
+  qaas/backends/ort_runner.py qaas/backends/hailo_adapter.py qaas/cli.py \
+  scripts/sample_calib.py scripts/eval_coco_map.py
 .venv/bin/python -m pytest -v tests/
 ./scripts/agy_sensitivity.sh verify
 ```
 
-Current suite status: **20 passed in 1.54s**.
+Current suite status: **27 passed in 3.32s**.
 
 ---
 
-## Contracts, Reviews & Roadmap
+## Design, Contracts & Reviews
 
-- [sensitivity_contract.md](docs/contracts/sensitivity_contract.md) — entry points, row provenance keys, diagnostics schema, and matching invariants
+- [design.md](docs/design.md) — living technical design reference for all subsystems and workflows
+- [sensitivity_contract.md](docs/contracts/sensitivity_contract.md) — entry points, metrics, provenance keys, diagnostics schema, and matching invariants
 - [hailo_worker_contract.md](docs/contracts/hailo_worker_contract.md) — versioned subprocess CLI & JSON result contract (`1.0`)
-- [architecture_review.md](docs/reports/architecture_review.md) — full architecture review, verified findings, and prioritized next steps (PTQ sweep with `--per-channel` / `Entropy`, MSE-aware policy ranking, letterbox preprocessing, chunked sensitivity scoring, and Hailo worker implementation)
+- [architecture_review.md](docs/reports/architecture_review.md) — dated `4c8c2b0` architecture review snapshot and `yolo11n.onnx` audit
