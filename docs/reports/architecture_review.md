@@ -1,50 +1,56 @@
 # `qaas_engine` Architectural & Code Review
 
 - **Date:** 2026-12-25
-- **Commit Reviewed:** `7426688` (`main` / `origin/main` — *Harden sensitivity analyzer, QDQ diagnostics, and tests*)
-- **Mode:** Read-only review (no source files, tests, models, or run artifacts modified)
+- **Commit Reviewed:** `4c8c2b0` (`main` / `origin/main` — *Harden sensitivity, policy, CLI, OrtRunner, and Hailo IPC contract*; prior review baseline: `7426688`)
+- **Mode:** Post-hardening review & `yolo11n.onnx` baseline audit
 - **Contract / Skill References:**
-  - [sensitivity_contract.md](../contracts/sensitivity_contract.md)
-  - [skill.md](../../.agents/skills/sensitivity-analyzer/skill.md)
+  - [sensitivity_contract.md](../contracts/sensitivity_contract.md) (31 lines)
+  - [hailo_worker_contract.md](../contracts/hailo_worker_contract.md) (49 lines)
+  - [skill.md](../../.agents/skills/sensitivity-analyzer/skill.md) (26 lines)
 - **Primary Files Reviewed:**
-  - [sensitivity.py](../../qaas/quant/sensitivity.py) (744 lines)
-  - [policy.py](../../qaas/quant/policy.py) (54 lines)
-  - [ort_runner.py](../../qaas/backends/ort_runner.py) (57 lines)
-  - [schema.py](../../qaas/report/schema.py) (64 lines)
-  - [cli.py](../../qaas/cli.py) (99 lines)
-  - [test_sensitivity_mapping.py](../../tests/test_sensitivity_mapping.py) (322 lines)
-  - Adjacent modules: [graph_info.py](../../qaas/analyzer/graph_info.py), [calib.py](../../qaas/quant/calib.py), [base.py](../../qaas/backends/base.py), [hailo_adapter.py](../../qaas/backends/hailo_adapter.py), [agy_sensitivity.sh](../../scripts/agy_sensitivity.sh), [pyproject.toml](../../pyproject.toml)
+  - [sensitivity.py](../../qaas/quant/sensitivity.py) (859 lines)
+  - [policy.py](../../qaas/quant/policy.py) (76 lines)
+  - [calib.py](../../qaas/quant/calib.py) (111 lines)
+  - [ort_runner.py](../../qaas/backends/ort_runner.py) (112 lines)
+  - [base.py](../../qaas/backends/base.py) (40 lines)
+  - [hailo_adapter.py](../../qaas/backends/hailo_adapter.py) (173 lines)
+  - [schema.py](../../qaas/report/schema.py) (168 lines)
+  - [cli.py](../../qaas/cli.py) (233 lines)
+  - [graph_info.py](../../qaas/analyzer/graph_info.py) (80 lines)
+  - [test_sensitivity_mapping.py](../../tests/test_sensitivity_mapping.py) (508 lines) & [test_hardening.py](../../tests/test_hardening.py) (165 lines)
+  - Tooling: [pyproject.toml](../../pyproject.toml) (30 lines), [agy_sensitivity.sh](../../scripts/agy_sensitivity.sh) (29 lines)
 
 ---
 
 ## Executive Summary & Verification Snapshot
 
-`qaas_engine` has a clean, well-bounded core for CPU ONNX Runtime QDQ sensitivity analysis: `qaas/quant/sensitivity.py` is properly decoupled from backend/Hailo assumptions, enforces topology-aware matching with explicit `branched_positional_blocked` safety, cleans up `_sensitivity_tmp` in `finally`, and passes all 10 unit tests.
+Following commit **`4c8c2b0`**, every P0 correctness bug, test-tooling mismatch, repository clutter item, CLI/calibration gap, `OrtRunner` protocol issue, and Hailo IPC contract gap from the `7426688` review has been resolved. The test suite now runs under `pytest` with **20/20 tests passing**, `runs/chain/model_mixed.onnx` no longer suffers the `Conv+Relu` fusion regression, and **`models/yolo11n.onnx` scores 331/331 tensors (0 unmapped, 0 skipped, 0 partial-batch issues)** in **37.76s** (~**1.81 GB** peak RSS).
 
-The highest-risk gaps before running `models/yolo11n.onnx` and integrating a Hailo DFC worker are: (1) a **confirmed fusion-breaking exclusion bug in `policy.py`** (reproduced empirically in `runs/chain/model_mixed.onnx`), (2) **sensitivity scoring edge cases** (all-zero tensors scoring `cosine_drift=1.0`, partial-batch `NaN`/mismatches silently dropped, rounding before sorting), (3) **missing `pytest` in `.venv`** despite skill/script references, (4) **`yolo11n.onnx` readiness gaps** (empty `calib_imgs/`, dynamic batch dim fallback bug, memory/double-calibration overhead, default MinMax per-tensor PTQ), and (5) **WSL2 CPU benchmark noise** (`p99` spikes up to 19x `p50`).
+The main remaining work has shifted from **pipeline correctness** to **quantization quality & DFC execution**: populating real calibration images in `calib_imgs/` (with optional YOLO letterbox preprocessing), refining mixed-precision ranking so near-zero activations with `mse=0.0` do not crowd out high-MSE conv layers, sweeping PTQ options (`--per-channel`, `Entropy`/`Percentile`, thread pinning), and implementing `scripts/hailo_compile_worker.py` in the isolated Hailo venv.
 
 | Check | Result |
 |---|---|
-| Environment | Python `3.14.4`, `onnx==1.24.0`, `onnxruntime==1.32.0`, 8 CPUs, providers `['AzureExecutionProvider', 'CPUExecutionProvider']` |
-| `unittest` | `PYTHONDONTWRITEBYTECODE=1 .venv/bin/python -B -m unittest -v tests/test_sensitivity_mapping.py` → **10/10 OK** (0.421s) |
-| `pytest` | `.venv/bin/python -m pytest` → **fails** (`No module named pytest`); called by [skill.md](../../.agents/skills/sensitivity-analyzer/skill.md#L25) and [agy_sensitivity.sh](../../scripts/agy_sensitivity.sh#L13) |
-| `models/yolo11n.onnx` | IR 8, opset 17, 320 named nodes (0 unnamed, 0 name collisions), 196 initializers (181 float32, 15 int64), static input `[1, 3, 640, 640]`, output `output0 [1, 84, 8400]`, 0 `Constant` nodes, 77 SiLU (`Sigmoid`+`Mul`) patterns, `Resize` flagged risky, 331 unique node outputs (**263.3 MB FP32/batch**; 661 raw `value_info` entries after `infer_shapes`) |
+| Environment | Python `3.14.4`, `onnx==1.24.0`, `onnxruntime==1.32.0`, `pytest==9.2.0`, 8 CPUs, providers `['AzureExecutionProvider', 'CPUExecutionProvider']` |
+| Compilation & Tests | `py_compile` clean on all 8 modules; `.venv/bin/python -m pytest -v tests/` → **20 passed in 1.54s** |
+| Target Isolation | Zero Hailo/NPU/DFC imports or assumptions in `qaas/quant/sensitivity.py` |
+| `runs/smoke` (`100` runs, `15` warmup) | `1/1` matched, `0` unmapped; FP32 `0.086 ms`, INT8 `0.103 ms`, Mixed `0.132 ms` |
+| `runs/chain` (`100` runs, `15` warmup) | `2/2` matched, `1` fused unmapped (`c1`); `excluded_nodes: ["conv_head", "conv_stem"]` (clean 3-node FP32 graph); `output` drift **`0.000173` → `0.0`** |
+| `runs/yolo11n` (`16` synthetic, `4` probe, `50` runs) | **331/331** matched & scored (`330 dq_trace`, `1 exact`), `0` unmapped/skipped/partial-batch; **37.76s** wall clock, **1.81 GB** peak RSS; FP32 `85.526 ms` (`10.244 MB`) → INT8 `54.258 ms` (`2.983 MB`) → Mixed `67.446 ms` (`3.174 MB`) |
 
-### Top Findings by Priority
+### Resolved in `4c8c2b0`
 
-| Priority | Area | Finding |
+| Prior Priority | Area | Resolution |
 |---|---|---|
-| **P0** | [policy.py](../../qaas/quant/policy.py#L29-L38) | Excludes fused activation node (`relu_stem`) instead of quantized compute op (`conv_stem`), breaking fusion and adding Q/DQ nodes in `runs/chain/model_mixed.onnx` |
-| **P0** | [sensitivity.py](../../qaas/quant/sensitivity.py#L364-L368) | All-zero tensors yield `cos=0.0` → `cosine_drift=1.0` even when `mse=0.0` |
-| **P0** | [sensitivity.py](../../qaas/quant/sensitivity.py#L682-L699) | Partial-batch `non_finite` / shape / dtype errors silently dropped when another batch succeeds |
-| **P0** | [policy.py](../../qaas/quant/policy.py#L37-L38) | `top_k_exclude=0` appends 1 node before breaking |
-| **P0** | Tooling | `pytest` missing from `.venv` while referenced by `skill.md` and `scripts/agy_sensitivity.sh` |
-| **P1** | [cli.py](../../qaas/cli.py#L46) / [ort_runner.py](../../qaas/backends/ort_runner.py#L28-L30) | Dynamic dim fallbacks set batch dim to `640` in `cli.py` and spatial dims to `1` in `ort_runner.py` |
-| **P1** | [base.py](../../qaas/backends/base.py#L21) / [ort_runner.py](../../qaas/backends/ort_runner.py#L15-L21) | `TargetBackend.benchmark` and `OrtRunner.benchmark` positional signatures disagree |
-| **P1** | [calib.py](../../qaas/quant/calib.py#L43-L46) | Empty `calib_imgs/` silently falls back to `min(max_samples, 16)` random uniform frames |
-| **P1** | [ort_runner.py](../../qaas/backends/ort_runner.py#L15-L56) | No thread pinning, GC control, or extra stats; 25–30 runs produce 12x–19x `p99` spikes on WSL2 |
-| **P1** | [schema.py](../../qaas/report/schema.py#L11-L63) | Report omits `sensitivity_diagnostics.json`, provenance, calibration source, and env metadata |
-| **P2** | [hailo_adapter.py](../../qaas/backends/hailo_adapter.py#L10-L28) | Hardcodes `/home/user/...` instead of `/home/gtsub/...` (or env config) and lacks subprocess `timeout` |
+| **P0** | [policy.py](../../qaas/quant/policy.py#L10-L76) | `prefer_quant_producer=True` default excludes `conv_stem` instead of fused `relu_stem` (fixed 13-node regression → clean 3-node FP32 graph); optional `exclude_op_types`; fixed `top_k_exclude <= 0` |
+| **P0** | [sensitivity.py](../../qaas/quant/sensitivity.py#L354-L370) | Single-pass `float64` `_pair_drift_metrics`: all-zero pairs yield `cosine_drift=0.0, mse=0.0`; `cos` clamped to `[-1.0, 1.0]`; `-0.0` normalized; sorts on unrounded floats before 6-decimal rounding |
+| **P0** | [sensitivity.py](../../qaas/quant/sensitivity.py#L691-L764) | Partial-batch `non_finite` / `shape_mismatch` / `dtype_mismatch` surfaced in `diagnostics["partial_batch_issues"]` + `WARNING` + `partial_batch_issue_count` |
+| **P0** | [sensitivity.py](../../qaas/quant/sensitivity.py) / [cli.py](../../qaas/cli.py) | Removed dead `_build_dq_to_producer_map`, unreachable branch in `_augment_model_with_outputs`, and unused `Optional` |
+| **P0** | Tooling & Layout | Installed `pytest 9.2.0`, declared `[project.optional-dependencies] dev` in [pyproject.toml](../../pyproject.toml#L19-L21), deleted `qaas/reports/` and empty stray root dirs (`~p/`, `report/`, `backends/`) |
+| **P1** | [cli.py](../../qaas/cli.py#L34-L200) | Reuses `info["inputs"]`, fixes dynamic batch dim (`0 -> 1`, spatial → `--imgsz`), saves full `sensitivity_rows.json`, reuses `calibration.cache`, exposes `--per-channel`, `--calibrate-method`, `--max-probe-batches`, `--warmup`, `--runs`, `--threads`, `--imgsz`, adds post-export `compute_output_drift` |
+| **P1** | [calib.py](../../qaas/quant/calib.py#L14-L96) | Added `load_calib_batches_with_meta`, 4D/channel validation, corrupt-image `try/except`, explicit `WARNING` on synthetic fallback, consistent `max_samples`, metadata flags |
+| **P1** | [schema.py](../../qaas/report/schema.py#L11-L168) | Bumped `schema_version` to `0.2`; adds `sensitivity_diagnostics_summary`, `output_drift_comparison`, `calibration`, `runtime`, `exclusion_strategy`, and `Top Sensitive Tensors` table |
+| **P1** | [base.py](../../qaas/backends/base.py#L8-L38) / [ort_runner.py](../../qaas/backends/ort_runner.py#L14-L112) | Aligned `TargetBackend` & `OrtRunner` signatures, `ORT_SEQUENTIAL`, optional thread pinning, `gc.collect()`, `uint8 [0, 256)` & dtype guards, defaults `runs=100, warmup=15`, full stats (`min`/`mean`/`std`/`p50`/`p95`/`p99`/`iqr`) + env metadata |
+| **P2** | [hailo_worker_contract.md](../contracts/hailo_worker_contract.md) / [hailo_adapter.py](../../qaas/backends/hailo_adapter.py#L10-L173) | Versioned IPC contract `1.0`, `HAILO_VENV_PYTHON` / `HAILO_WORKER_SCRIPT` env resolution, `onnx_path`/HEF checks, `timeout_s=1800`, JSON parsing |
 
 ---
 
@@ -52,45 +58,49 @@ The highest-risk gaps before running `models/yolo11n.onnx` and integrating a Hai
 
 [cli.py](../../qaas/cli.py) exposes two Typer commands:
 
-- **`qaas analyze <model>`** ([cli.py#L25-L28](../../qaas/cli.py#L25-L28)): calls [`analyze_onnx`](../../qaas/analyzer/graph_info.py#L21-L79), runs `onnx.checker.check_model` and `shape_inference.infer_shapes`, computes size/opsets/weight bytes/input shapes/dynamic flags/top 12 ops/`RISKY_OPS`, and prints JSON.
-- **`qaas run <model> <calib_dir>`** ([cli.py#L32-L95](../../qaas/cli.py#L32-L95)): executes the full FP32 → INT8 PTQ → sensitivity → policy → mixed-precision → benchmark → diff report pipeline.
+- **`qaas analyze <model>`** ([cli.py#L51-L54](../../qaas/cli.py#L51-L54)): calls [`analyze_onnx`](../../qaas/analyzer/graph_info.py#L21-L80), runs `onnx.checker.check_model` and `shape_inference.infer_shapes`, computes size/opsets/weight bytes/input shapes/dynamic flags/top 12 ops/`RISKY_OPS`, and prints JSON.
+- **`qaas run <model> <calib_dir>`** ([cli.py#L58-L229](../../qaas/cli.py#L58-L229)): executes the full FP32 → INT8 PTQ → sensitivity → policy → mixed-precision → output drift check → benchmark → diff report pipeline.
 
 ```mermaid
 flowchart LR
     A["FP32 ONNX model"] --> B["analyze_onnx\n(graph_info.py)"]
-    A --> C["load_calib_batches\n(calib.py)"]
-    C --> D["quantize_static\n(INT8 QDQ)"]
+    B --> C["load_calib_batches_with_meta\n(calib.py)"]
+    C --> D["quantize_static\n(INT8 QDQ + calibration.cache)"]
     D --> E["model_int8.onnx"]
     A --> F["analyze_layer_sensitivity\n(sensitivity.py, ORT_DISABLE_ALL)"]
     E --> F
     C --> F
-    F --> G["sensitivity_diagnostics.json"]
-    F --> H["build_mixed_precision_policy\n(policy.py)"]
+    F --> G["sensitivity_rows.json +\nsensitivity_diagnostics.json"]
+    F --> H["build_mixed_precision_policy\n(policy.py, quant_producer)"]
     H --> I["policy.json"]
-    I --> J["quantize_static\n(nodes_to_exclude)"]
+    I --> J["quantize_static\n(nodes_to_exclude + reuse cache)"]
     C --> J
     J --> K["model_mixed.onnx"]
-    A --> L["OrtRunner.benchmark\n(ort_runner.py)"]
-    E --> L
+    E --> L["compute_output_drift\n(sensitivity.py)"]
     K --> L
-    B --> M["write_diff_report\n(report/schema.py)"]
-    I --> M
-    L --> M
-    M --> N["report.json + report.md"]
-    E -. "decoupled subprocess bridge" .-> O["hailo_adapter.py\n(stubbed, not called by run)"]
+    A --> M["OrtRunner.benchmark\n(ort_runner.py, 100 runs)"]
+    E --> M
+    K --> M
+    B --> N["write_diff_report\n(schema.py v0.2)"]
+    G --> N
+    I --> N
+    L --> N
+    M --> N
+    N --> O["report.json + report.md"]
+    E -. "IPC contract v1.0" .-> P["hailo_adapter.py\n(worker pending)"]
 ```
 
 ### Artifacts Produced by `qaas run`
 
 | Artifact | Producer | Notes |
 |---|---|---|
-| `model_int8.onnx` | `quantize_static` ([cli.py#L50-L57](../../qaas/cli.py#L50-L57)) | `QuantFormat.QDQ`, `QUInt8` activations, `QInt8` weights, default `MinMax` per-tensor |
-| `sensitivity_diagnostics.json` | [`analyze_layer_sensitivity`](../../qaas/quant/sensitivity.py#L585-L732) | Topology summary, matched/unmapped/skipped counts, ignored tensor groups |
-| `policy.json` | [`build_mixed_precision_policy`](../../qaas/quant/policy.py#L10-L49) | `excluded_nodes` and `top_sensitive_tensors` (truncated to `top_k_exclude`) |
-| `model_mixed.onnx` | `quantize_static` ([cli.py#L67-L75](../../qaas/cli.py#L67-L75)) | Re-quantized with `nodes_to_exclude=policy["excluded_nodes"]` (no calibration cache) |
-| `report.json`, `report.md` | [`write_diff_report`](../../qaas/report/schema.py#L11-L63) | Graph info, 3 benchmark structs, policy (diagnostics not embedded) |
-
-`qaas/backends/hailo_adapter.py` ([hailo_adapter.py#L7-L34](../../qaas/backends/hailo_adapter.py#L7-L34)) is isolated as a subprocess bridge and never imported by `sensitivity.py` or `cli.py`.
+| `calibration.cache` | `quantize_static` ([cli.py#L104-L150](../../qaas/cli.py#L104-L150)) | Shared across INT8 PTQ and Mixed QDQ exports (no double calibration) |
+| `model_int8.onnx` | `quantize_static` ([cli.py#L109-L119](../../qaas/cli.py#L109-L119)) | `QuantFormat.QDQ`, `QUInt8` activations, `QInt8` weights, configurable `--per-channel` & `--calibrate-method` |
+| `sensitivity_rows.json` | [`analyze_layer_sensitivity`](../../qaas/quant/sensitivity.py#L589-L773) | Full ranked list of all scored tensors with provenance keys |
+| `sensitivity_diagnostics.json` | [`analyze_layer_sensitivity`](../../qaas/quant/sensitivity.py#L589-L773) | Topology summary, matched/unmapped/skipped/`partial_batch_issues`, ignored groups |
+| `policy.json` | [`build_mixed_precision_policy`](../../qaas/quant/policy.py#L10-L76) | `exclusion_strategy`, `excluded_nodes`, `top_sensitive_tensors` |
+| `model_mixed.onnx` | `quantize_static` ([cli.py#L138-L150](../../qaas/cli.py#L138-L150)) | Re-quantized with `nodes_to_exclude=policy["excluded_nodes"]` |
+| `report.json`, `report.md` | [`write_diff_report`](../../qaas/report/schema.py#L11-L168) | Schema `0.2`: graph, benchmarks, policy, diagnostics summary, output drift comparison, calibration & runtime metadata |
 
 ---
 
@@ -98,24 +108,16 @@ flowchart LR
 
 ### 2.1 Graph Augmentation & ORT Execution
 
-- [`_collect_known_types`](../../qaas/quant/sensitivity.py#L40-L63) gathers element types from initializers, `input`/`value_info`/`output`, `Constant` node `value` attributes, and infers `DequantizeLinear` output dtypes from their `scale` tensor when absent.
-- [`_augment_model_with_outputs`](../../qaas/quant/sensitivity.py#L300-L338) clones the model, runs `shape_inference.infer_shapes` (falling back to the raw copy on exception), and appends every numeric intermediate tensor not already in `graph.output` while preserving existing graph outputs:
-  - FP32 graph skips `{"Constant"}`.
-  - Quantized graph skips `{"Constant", "QuantizeLinear"}`.
-- Augmented models are written to `work_dir/_sensitivity_tmp` ([sensitivity.py#L617-L619](../../qaas/quant/sensitivity.py#L617-L619)) and always deleted in `finally`.
-- Sessions run on `CPUExecutionProvider` with `GraphOptimizationLevel.ORT_DISABLE_ALL` so QDQ nodes are not fused away during measurement. Feeds are filtered to each session's declared input names ([sensitivity.py#L673-L674](../../qaas/quant/sensitivity.py#L673-L674)).
+- [`_collect_known_types`](../../qaas/quant/sensitivity.py#L40-L63) gathers element types from initializers, `input`/`value_info`/`output`, `Constant` node values, and `DequantizeLinear` output dtypes inferred from `scale`.
+- [`_augment_model_with_outputs`](../../qaas/quant/sensitivity.py#L300-L338) clones each model, runs `shape_inference.infer_shapes` (with fallback on exception), and appends every numeric intermediate tensor while keeping existing graph outputs (FP32 skips `{"Constant"}`; quant skips `{"Constant", "QuantizeLinear"}`).
+- Augmented models live in `work_dir/_sensitivity_tmp` ([sensitivity.py#L625-L627](../../qaas/quant/sensitivity.py#L625-L627)), always deleted in `finally`.
+- Sessions run on `CPUExecutionProvider` with `ORT_DISABLE_ALL`; feed dicts are filtered to declared session input names ([sensitivity.py#L682-L683](../../qaas/quant/sensitivity.py#L682-L683), [line 810](../../qaas/quant/sensitivity.py#L810)).
 
-### 2.2 Producer/Consumer Mapping & Linearity Classification
+### 2.2 Producer/Consumer Mapping, QDQ Tracing & 3-Tier Matching
 
-- [`_build_tensor_topology`](../../qaas/quant/sensitivity.py#L66-L229) computes canonical node labels (`node.name or f"{node.op_type}_{idx}"`).
-  - For the quantized graph (`transparent_qdq=True`), producer tracing walks backwards through `QuantizeLinear`/`DequantizeLinear` via `node.input[0]`, and consumer tracing performs BFS forward through QDQ nodes to collect real compute consumers.
-  - Initializers and `Constant` outputs are excluded from data-edge tracking and `fan_in_gt1` counts.
-  - `is_linear_chain` is `True` only when all six conditions hold: `len(data_inputs) == 1`, `len(graph_outputs) == 1`, `fan_out_gt1_tensors == 0`, `fan_in_gt1_nodes == 0`, `multi_output_nodes == 0`, and `branch_ops == []` (`BRANCH_OPS = {"Concat", "Add", "Split", "Slice", "Sub"}`).
-
-### 2.3 QDQ Tracing & 3-Tier Tensor Matching
-
-- [`_analyze_quant_qdq`](../../qaas/quant/sensitivity.py#L243-L297) maps each `DequantizeLinear` output one hop back across `QuantizeLinear` (`orig_tensor = q_input_by_out.get(dq_in, dq_in)` at [line 277](../../qaas/quant/sensitivity.py#L277)) and assigns each DQ output one of four roles: `weight_dq`, `graph_input_dq`, `graph_output_dq`, or `activation_dq`. It also builds `pre_q_to_dq_outs` to defer pre-Q tensors when a post-QDQ activation DQ exists.
-- [`_match_tensors`](../../qaas/quant/sensitivity.py#L412-L582) runs a 3-tier matching cascade:
+- [`_build_tensor_topology`](../../qaas/quant/sensitivity.py#L66-L229) maps tensors to canonical node labels (`node.name or f"{node.op_type}_{idx}"`), traces transparently through QDQ when `transparent_qdq=True`, excludes initializers/`Constant` outputs from data edges, and classifies `is_linear_chain`.
+- [`_analyze_quant_qdq`](../../qaas/quant/sensitivity.py#L243-L297) traces `DequantizeLinear` outputs one hop back through `QuantizeLinear` ([line 277](../../qaas/quant/sensitivity.py#L277)) and classifies each DQ output as `weight_dq`, `graph_input_dq`, `graph_output_dq`, or `activation_dq`.
+- [`_match_tensors`](../../qaas/quant/sensitivity.py#L414-L586) executes the 3-tier cascade:
 
 ```mermaid
 flowchart TD
@@ -128,141 +130,112 @@ flowchart TD
     L -- "No" --> B["Log WARNING;\npositional_fallback_blocked=True;\ntag unmapped branched_positional_blocked"]
     P3 --> U
     B --> U
-    U --> M["Score up to 8 probe batches\nin float64 (shape/dtype/finite guards)"]
-    M --> R["Sort by (cosine_drift, mse) desc"]
+    U --> M["Single-pass float64 drift & MSE\n(zero-norm guard, partial-batch tracking)"]
+    M --> R["Sort unrounded (drift, mse) desc;\nround to 6 decimals"]
 ```
 
-- [`_is_fused_or_missing`](../../qaas/quant/sensitivity.py#L371-L395) runs a BFS forward through FP32 consumers absent from the quantized graph; if any downstream FP32 output tensor matched, the unmapped tensor is tagged `fused_or_missing` (verified on `c1` in `chain_conv.onnx`).
-- Drift metrics ([sensitivity.py#L689-L725](../../qaas/quant/sensitivity.py#L689-L725)) evaluate up to 8 probe batches (`batches[:min(len(batches), 8)]`), guard equal shapes, numeric dtypes, and finiteness, average `1.0 - cosine_similarity` and `mse` across valid batches, round to 6 decimals, and sort descending by `(cosine_drift, mse)`.
+- [`_is_fused_or_missing`](../../qaas/quant/sensitivity.py#L373-L397) detects fused FP32 intermediates (e.g., `c1` in `chain_conv.onnx`) via BFS across absent FP32 consumers.
+- [`compute_output_drift`](../../qaas/quant/sensitivity.py#L776-L840) runs only shared graph outputs (no intermediate augmentation) to compare `model_int8.onnx` vs `model_mixed.onnx` against FP32.
 
-### 2.4 Policy Generation, Benchmarking & Reporting
+### 2.3 Policy Generation, Benchmarking & Hailo IPC
 
-- [`build_mixed_precision_policy`](../../qaas/quant/policy.py#L10-L49) loads the FP32 model to build `real_node_names` (non-empty `node.name` only) and `tensor_to_node` (preventing synthetic labels like `"Conv_0"` from leaking into `excluded_nodes`). It prefers `row["producer_node"]` if real, else `tensor_to_node.get(row["tensor"])`, deduplicates, and stops at `top_k_exclude`.
-- [`OrtRunner.benchmark`](../../qaas/backends/ort_runner.py#L15-L56) creates a default `CPUExecutionProvider` session, synthesizes deterministic inputs (`default_rng(123)`), executes `warmup` iterations (default 5), times `runs` iterations (default 30; CLI passes 25) via `time.perf_counter()`, and returns `BenchmarkResult(p50_ms, p99_ms, artifact_mb, ...)`.
-- [`write_diff_report`](../../qaas/report/schema.py#L11-L63) writes `report.json` and `report.md` with graph info, three benchmark dicts, and `policy["excluded_nodes"]`.
-
----
-
-## 3. Concrete Improvement Points
-
-### 3.1 Bugs & Semantic Correctness
-
-1. **CRITICAL — `policy.py` excludes fused activation nodes instead of quantized compute ops (empirically verified):**
-   - In `runs/chain/model_int8.onnx`, `conv_stem` + `relu_stem` fuse so `r1` has `producer_node = "relu_stem"` and `quant_producer_node = "conv_stem"`.
-   - [policy.py#L29-L33](../../qaas/quant/policy.py#L29-L33) selects `producer_node` (`"relu_stem"`), producing `excluded_nodes: ["relu_stem"]`.
-   - Inspecting `runs/chain/model_mixed.onnx` shows that excluding `relu_stem` **broke `Conv+Relu` fusion**, left **both `conv_stem` and `conv_head` quantized**, and **inserted an extra `Q/DQ` pair on `c1`** (node count increased **10 → 13**; artifact size increased **0.004 MB → 0.005 MB**; see [Appendix A](#appendix-a-runschain-fusion-regression)).
-   - On `yolo11n.onnx`, excluding non-Conv/layout/activation nodes (`Sigmoid`, `Mul`, `Concat`, `Add`, `Reshape`, `Transpose`) risks the same regression.
-2. **All-zero tensors falsely rank as maximum drift (`cosine_drift = 1.0`):**
-   - [`_cosine_similarity`](../../qaas/quant/sensitivity.py#L364-L368) computes `np.dot(va, vb) / (norm(va) * norm(vb) + 1e-12)`. For two all-zero tensors (e.g., dead activations or zero padding), `cos = 0.0` → `cosine_drift = 1.0` despite `mse = 0.0`, pinning exact matches to the top of the sensitivity ranking.
-3. **Partial-batch `non_finite` / shape / dtype mismatches silently dropped:**
-   - At [sensitivity.py#L682-L699](../../qaas/quant/sensitivity.py#L682-L699), if batch 0 succeeds and batch 1 produces `NaN`, `skipped_reasons.setdefault(pair, "non_finite")` is set, but because `samples` is non-empty from batch 0, the pair is scored on batch 0 only and never appears in `skipped_pairs` or warnings.
-4. **Rounding before sorting + unclamped cosine:**
-   - `cosine_drift` and `mse` are rounded to 6 decimals ([sensitivity.py#L714-L715](../../qaas/quant/sensitivity.py#L714-L715)) *before* `ranked.sort(...)` ([line 725](../../qaas/quant/sensitivity.py#L725)), collapsing sub-`1e-6` differences into arbitrary insertion-order ties. Unclamped `cos` can exceed `1.0` in float64, yielding `-0.0` drift.
-5. **`top_k_exclude=0` off-by-one:**
-   - [policy.py#L37-L38](../../qaas/quant/policy.py#L37-L38) checks `if len(excluded_nodes) >= top_k_exclude: break` *after* appending, so `top_k_exclude=0` still excludes 1 node.
-6. **Dynamic shape fallback bugs:**
-   - [cli.py#L46](../../qaas/cli.py#L46) replaces *every* dynamic dim (including batch dim `0`) with `640` (would attempt `[640, 3, 640, 640]`).
-   - [ort_runner.py#L28-L30](../../qaas/backends/ort_runner.py#L28-L30) replaces every dynamic dim with `1` (benchmarks dynamic spatial inputs at `1x1`).
-7. **`TargetBackend` / `OrtRunner` signature mismatch:**
-   - [`TargetBackend.benchmark`](../../qaas/backends/base.py#L21) takes `(model_path, runs=30, warmup=5)`, while [`OrtRunner.benchmark`](../../qaas/backends/ort_runner.py#L15-L21) inserts `precision_mode="FP32"` before `runs`. Positional protocol calls pass `runs` into `precision_mode`.
-8. **Silent `calib_dir` random fallback capped at 16:**
-   - `calib_imgs/` is empty and `cli.py` does not require `exists=True`. [`load_calib_batches`](../../qaas/quant/calib.py#L43-L46) silently replaces empty/missing dirs with `min(max_samples, 16)` uniform random `[0, 1)` frames (ignoring `--samples 32`) with no warning and no metadata flag.
-9. **Wrong user path & missing timeout in `hailo_adapter.py`:**
-   - [hailo_adapter.py#L10-L11](../../qaas/backends/hailo_adapter.py#L10-L11) hardcodes `/home/user/...` instead of `/home/gtsub/...` (or env/config), lacks a `timeout` on `subprocess.run` ([line 23](../../qaas/backends/hailo_adapter.py#L23)), and does not validate `onnx_path` or `out_hef_path` existence.
-
-### 3.2 Multi-Branch / `yolo11n.onnx` Fragility & Performance
-
-- **Peak activation memory:** `yolo11n.onnx` has 331 unique node outputs totaling **263.3 MB FP32/batch** (661 `value_info` entries after `infer_shapes`, indicating duplicate `value_info` entries). Running FP32 and QDQ sessions simultaneously holds **~526.6 MB** of outputs per batch, plus two extra full `float64` allocations per tensor in [`_cosine_similarity`](../../qaas/quant/sensitivity.py#L364-L368) and [diff calculation](../../qaas/quant/sensitivity.py#L690). Single-pass `float64` norm/dot/MSE or chunked output fetches will cut peak RAM.
-- **Default PTQ config & double calibration:** [cli.py#L50-L75](../../qaas/cli.py#L50-L75) calls `quantize_static` twice with default `per_channel=False`, `calibrate_method=MinMax`, no `calibration_cache_path`, and no `extra_options`/`op_types_to_quantize` controls. YOLO11n contains 77 SiLU (`Sigmoid`+`Mul`), 2 `Softmax`, 2 `MatMul`, 2 `Resize`, and 1 `Div`—default per-tensor MinMax PTQ can cause severe drift on these ops, and calibration runs twice.
-- **`duplicate_target` order dependence:** When one `Q` output feeds multiple `DQ` nodes on multi-branch `Concat`/`Add`/`Split` consumers, Pass 2 ([sensitivity.py#L473-L475](../../qaas/quant/sensitivity.py#L473-L475)) keeps whichever `dq_out` appears first in `quant_out_names` and drops the rest as `duplicate_target`.
-- **Single-hop QDQ tracing:** [`_analyze_quant_qdq`](../../qaas/quant/sensitivity.py#L277) traces only one `Q -> DQ` hop.
-- **`BRANCH_OPS` constant-bias sensitivity:** Checking `node.op_type in BRANCH_OPS` without checking data-input count can classify a linear chain with constant bias `Add`/`Sub` as branched (harmless on `yolo11n.onnx`, which is genuinely multi-branch).
-- **`branched_positional_blocked` masking:** At [sensitivity.py#L526-L546](../../qaas/quant/sensitivity.py#L526-L546), when `pairs_spec` is empty on a branched graph, every unmapped tensor is tagged `branched_positional_blocked` without checking `fused_or_missing`.
-- **Repeated `onnx.load`:** `qaas run` loads the FP32 model 4 times (`graph_info`, `analyze_layer_sensitivity`, `policy`, plus ORT).
-- **Concurrent `_sensitivity_tmp` race:** Parallel runs sharing the same `out_dir` will clobber `work_dir/_sensitivity_tmp`.
-
-### 3.3 WSL2 Benchmarking Noise ([ort_runner.py](../../qaas/backends/ort_runner.py))
-
-Observed latency numbers from `runs/chain/report.md` show severe tail jitter at `runs=25, warmup=5`:
-
-| Variant | p50 (ms) | p99 (ms) | p99 / p50 | Size (MB) |
-|---|---:|---:|---:|---:|
-| FP32 | 0.227 | 4.266 | **18.8x** | 0.011 |
-| INT8 PTQ | 0.391 | 4.819 | **12.3x** | 0.004 |
-| Mixed Precision | 0.241 | 0.453 | 1.9x | 0.005 |
-
-- At 25 samples, `np.percentile(arr, 99)` ([ort_runner.py#L53](../../qaas/backends/ort_runner.py#L53)) is essentially the single worst outlier.
-- Missing `SessionOptions` thread pinning (`intra_op_num_threads`, `inter_op_num_threads`), `gc.collect()` before timing, extra distribution stats (`min`/`mean`/`std`/`p95`/IQR), and run metadata (`runs`, `warmup`, ORT version, CPU count, thread settings).
-- `rng.integers(0, 255, dtype=np.uint8)` ([line 34](../../qaas/backends/ort_runner.py#L34)) excludes `255` (`high` is exclusive).
-- Non-`float16`/`uint8` inputs (e.g., `int64`, `bool`, `bfloat16`) silently fall through to `float32`.
-
-### 3.4 Error Handling, Observability & Test Gaps
-
-- [cli.py#L45](../../qaas/cli.py#L45) assumes `sess.get_inputs()[0]` exists and ignores extra inputs; could reuse `info["inputs"]` from `analyze_onnx` instead of opening an extra ORT session.
-- `cli.py` discards sensitivity rows beyond `top_k_exclude`, does not validate `top_k_exclude >= 0`, configures no logging handler, and never re-scores `model_mixed.onnx` to verify whether exclusions actually reduced output drift.
-- [schema.py](../../qaas/report/schema.py#L11-L63) omits `sensitivity_diagnostics.json`, row provenance (`quant_tensor`, `match_source`, `quant_producer_node`, drift/MSE), calibration source (`real` vs `synthetic`), and environment metadata. Also assumes required keys exist without validation.
-- [calib.py](../../qaas/quant/calib.py#L34-L47) has no `try/except` around `Image.open`, crashes on non-4D or non-1/3-channel tensors, and uses stretch resize rather than letterbox preprocessing.
-- Missing unit tests in [test_sensitivity_mapping.py](../../tests/test_sensitivity_mapping.py): all-zero tensors, partial-batch `NaN`, `duplicate_target`, `Split`/multi-output matching, `policy.py` with `top_k_exclude=0` and fused nodes, `OrtRunner` protocol conformance, `cli.py`, and `report/schema.py`. Also `test_dtype_shape_non_finite_guards` attaches unused `zero` and `nan_arr` initializers to `fp32_model`, emitting ORT warnings.
-
-### 3.5 Unused, Duplicate & Stray Files / Dead Code
-
-- **`qaas/reports/__init__.py`:** Empty duplicate package beside `qaas/report/` (only contains `__version__ = "0.1.0"`, still packaged by `include = ["qaas*"]` in [pyproject.toml#L24](../../pyproject.toml#L24)).
-- **Empty stray directories at repo root:** `backends/`, `report/`, `~p/` (plus `docs/reports/`, now used by this review).
-- **Stale run artifacts (gitignored via `runs/` in [`.gitignore`](../../.gitignore)):** `runs/smoke/` and `runs/chain/` predate the current `sensitivity.py` (no `sensitivity_diagnostics.json`, no provenance fields in `policy.json`, `runs/smoke/policy.json` has `excluded_nodes: []`).
-- **Dead code:**
-  - [`_build_dq_to_producer_map`](../../qaas/quant/sensitivity.py#L358-L361) is unused anywhere.
-  - Lines 326–329 in [`_augment_model_with_outputs`](../../qaas/quant/sensitivity.py#L326-L329) (`if out_name in existing_outputs:`) are unreachable because `seen_candidates` is seeded with `existing_outputs` at [line 317](../../qaas/quant/sensitivity.py#L317).
-  - `from typing import Optional` in [cli.py#L5](../../qaas/cli.py#L5) is unused.
-- **`models/.export_venv/`:** Already gitignored via `.export_venv/` in [`.gitignore`](../../.gitignore), though worth relocating out of `models/` for cleanliness.
+- [`build_mixed_precision_policy`](../../qaas/quant/policy.py#L10-L76) resolves `quant_producer_node` first when `prefer_quant_producer=True` and present in `real_node_names` ([line 42](../../qaas/quant/policy.py#L42)), applies optional `exclude_op_types` filtering ([line 67](../../qaas/quant/policy.py#L67)), and guards `top_k_exclude > 0` ([line 38](../../qaas/quant/policy.py#L38)).
+- [`OrtRunner.benchmark`](../../qaas/backends/ort_runner.py#L37-L112) validates file existence, configures `ORT_SEQUENTIAL` and optional thread pinning ([line 57](../../qaas/backends/ort_runner.py#L57)), generates dtype-correct dummy inputs (`_make_dummy_input`, [line 14](../../qaas/backends/ort_runner.py#L14)), runs `gc.collect()` before timing ([line 84](../../qaas/backends/ort_runner.py#L84)), and emits `min`/`mean`/`std`/`p50`/`p95`/`p99`/`iqr` + environment metadata ([line 92](../../qaas/backends/ort_runner.py#L92)).
+- [`compile_hef_via_hailo_venv`](../../qaas/backends/hailo_adapter.py#L52-L173) implements `CONTRACT_VERSION = "1.0"` with env-var path resolution ([lines 14–30](../../qaas/backends/hailo_adapter.py#L14-L30)), structured JSON parsing ([line 32](../../qaas/backends/hailo_adapter.py#L32)), and `timeout=timeout_s` ([line 118](../../qaas/backends/hailo_adapter.py#L118)).
 
 ---
 
-## 4. Prioritized Next Steps
+## 3. Remaining Open Improvement Points
+
+### 3.1 Quantization Quality & Mixed-Precision Policy (New Findings from `yolo11n.onnx`)
+
+1. **Synthetic calibration distorts `yolo11n.onnx` sensitivity ranking:**
+   - `calib_imgs/` is still empty, so `runs/yolo11n` ran on 16 uniform random frames (`calibration_source: "synthetic"`).
+   - Under random noise, `/model.23/Sigmoid_output_0` ranked **#1** with `cosine_drift = 0.817916` and **`mse = 0.0`** (tiny near-zero class probabilities make cosine angle unstable).
+   - Excluding the top 10 tensors (mixing `Sigmoid`, `Split`, `Mul`, `Add`, and `Conv`) slightly **worsened** `output0` drift (`0.001161` → `0.001187`, MSE `8.478151` → `8.688232`) and increased latency (`54.258 ms` → `67.446 ms`).
+2. **Cosine-only ranking lacks MSE/op-type CLI controls:**
+   - High-MSE conv layers such as `/model.23/cv3.1/cv3.1.1/cv3.1.1.1/conv/Conv_output_0` (`mse = 2.781882`, `drift = 0.137693`) ranked #6 behind `/model.23/Sigmoid_output_0` (`mse = 0.0`).
+   - [policy.py](../../qaas/quant/policy.py#L10-L76) supports `exclude_op_types` and `prefer_quant_producer`, but [cli.py](../../qaas/cli.py#L58-L74) does not yet expose `--exclude-op-types`, `--min-mse`, or hybrid MSE/cosine ranking flags.
+3. **No letterbox preprocessing yet:**
+   - [calib.py](../../qaas/quant/calib.py) currently uses stretch `.resize((width, height))` + `/255.0`. YOLO detection calibration generally benefits from aspect-preserving letterbox padding once real images are added.
+4. **PTQ tuning sweep not yet run on real images:**
+   - `runs/yolo11n` used default `MinMax` per-tensor `QUInt8`. Per-channel weight quantization (`--per-channel`) and `Entropy`/`Percentile` calibration have not yet been benchmarked against real images.
+
+### 3.2 Performance, Topology Accounting & Minor Code Gaps
+
+- **Peak RAM & repeated model loads:** `runs/yolo11n` peaked at **1,901,124 KB (~1.81 GB RSS)** and **37.76s** wall clock (4 probe batches, 50 runs). [sensitivity.py](../../qaas/quant/sensitivity.py#L589-L773) still fetches all 331 intermediate outputs in a single `sess.run` call (chunked output fetches would reduce peak RAM on larger models), and `qaas run` calls `onnx.load` multiple times across modules.
+- **`quant_stripped.fan_out_gt1_tensors` over-counts relative to FP32:** `runs/yolo11n/sensitivity_diagnostics.json` reports `quant_stripped.fan_out_gt1_tensors = 345` vs `fp32.fan_out_gt1_tensors = 115` because both `pre_q` and `dq_out` tensors trace through QDQ to the same consumers. Harmless for `is_linear_chain` (already `False`), worth deduplicating if exact branch-count parity is desired.
+- **Unchanged low-risk subtleties in `sensitivity.py`:** single-hop QDQ tracing ([line 277](../../qaas/quant/sensitivity.py#L277)), `BRANCH_OPS` flagging constant-bias `Add`/`Sub`, order-dependent `duplicate_target` tie-breaking ([line 475](../../qaas/quant/sensitivity.py#L475)), `branched_positional_blocked` masking `fused_or_missing` when `pairs_spec` is empty ([lines 528–548](../../qaas/quant/sensitivity.py#L528-L548)), and concurrent `_sensitivity_tmp` collision if two jobs share the same `out_dir`.
+- **WSL2 benchmark tail jitter when threads are unpinned:** Even at 100 runs, tiny `runs/chain` FP32 showed `p50=0.308 ms` / `p99=4.358 ms` with `threads=None`. Benchmarking with explicit `--threads` pinning (e.g., `4` physical cores) has not yet been compared.
+- **Hailo worker script not yet created:** `hailo_adapter.py` and `hailo_worker_contract.md` (`1.0`) are ready, while `scripts/hailo_compile_worker.py` still needs to be implemented inside the isolated `hailo_venv`.
+- **Minor layout note:** `models/.export_venv/` remains inside `models/` (properly gitignored via `.export_venv/` in [`.gitignore`](../../.gitignore)).
+
+---
+
+## 4. Prioritized Next Steps (Post-`4c8c2b0`)
 
 | Priority | Action | Concrete Target |
 |---|---|---|
-| **P0** | Fix sensitivity & policy correctness bugs | Guard all-zero cosine drift, clamp `cos` to `[-1, 1]`, sort unrounded floats, single-pass `float64` metrics, surface partial-batch errors in `diagnostics`, fix `top_k_exclude <= 0`, choose fused-node exclusion policy (`quant_producer_node` / op-type filter) |
-| **P0** | Add regression tests & remove dead code | Cover zero tensors, partial-batch `NaN`, `duplicate_target`, `Split`, `top_k_exclude=0`, fused-node policy; delete `_build_dq_to_producer_map`, unreachable branch, unused `Optional` |
-| **P0** | Align test tooling & clean duplicates | Install `pytest` in `.venv` (plus `[project.optional-dependencies] dev`) or switch `skill.md` and `scripts/agy_sensitivity.sh` to `unittest`; remove `qaas/reports/` and empty stray root dirs (`~p/`, `report/`, `backends/`) |
-| **P1** | Prepare `cli.py` & `calib.py` for `yolo11n.onnx` | Populate `calib_imgs/`, warn/tag `calibration_source`, fix dynamic batch dim (`0 -> 1`), reuse `info["inputs"]`, save full `sensitivity_rows.json`, enable `calibration_cache_path`, expose `--per-channel` / `--calibrate-method` / `--max-probe-batches`, add post-policy drift check on `model_mixed.onnx` |
-| **P1** | Upgrade `report/schema.py` | Embed/link `sensitivity_diagnostics.json` summary, provenance fields, calibration source, and environment metadata |
-| **P1** | Harden `OrtRunner` for WSL2 | Align `TargetBackend` signature, pin threads, `gc.collect()`, raise defaults (`warmup=15, runs=100`), record `min`/`mean`/`std`/`p95`/IQR/ORT version/CPU count |
-| **P2** | Run `yolo11n.onnx` baseline & refresh `runs/` | Audit `sensitivity_diagnostics.json`, peak RAM, SiLU/DFL/Concat/Resize drift, and verify `model_mixed.onnx` improves `output0` drift over `model_int8.onnx`; regenerate `smoke` and `chain` |
-| **P2** | Isolate Hailo DFC compilation | Add `docs/contracts/hailo_worker_contract.md`, replace `/home/user/...` with env/config defaults, add `timeout` and input/output checks in `hailo_adapter.py`, keep `sensitivity.py` free of NPU assumptions |
+| **P0** | Populate real calibration set & add letterbox option | Add representative detection images to `calib_imgs/`, add optional `--letterbox` preprocessing in `calib.py`/`cli.py`, confirm `calibration_source: "real"` in `report.json` |
+| **P0** | Improve mixed-precision ranking & CLI exposure | Expose `--exclude-op-types`, `--min-mse`, and `--prefer-fp32-producer` in `cli.py`; add MSE-weighted / thresholded ranking option in `policy.py` so `mse=0.0` noise outliers don't displace high-MSE `Conv` layers |
+| **P1** | Run `yolo11n.onnx` PTQ & mixed-precision sweep | On real images, compare `MinMax` vs `Entropy`/`Percentile`, `--per-channel`, `--threads 4`, and `Conv`-only exclusions; verify `model_mixed.onnx` reduces `output0` drift vs `model_int8.onnx` |
+| **P1** | Tighten `quant_stripped` fan-out & add chunking | Deduplicate `pre_q` / `dq_out` pairs in `quant_stripped.fan_out_gt1_tensors`; add optional output-tensor chunking in `analyze_layer_sensitivity` for models larger than `yolo11n` |
+| **P2** | Implement Hailo DFC compile worker | Create `scripts/hailo_compile_worker.py` in isolated `hailo_venv` honoring [hailo_worker_contract.md](../contracts/hailo_worker_contract.md) (`1.0`); add mock/real worker integration test |
+| **P2** | Stabilize WSL2 benchmarks & run comparison | Test pinned `--threads` defaults across runs and optionally add a `qaas compare <run_a> <run_b>` command for diffing `report.json` artifacts |
 
 ---
 
-## Appendix A: `runs/chain` Fusion Regression
+## Appendix A: `runs/chain` Before vs After (`7426688` → `4c8c2b0`)
 
-Comparing `runs/chain/model_int8.onnx` (10 nodes, 0.004 MB) vs `runs/chain/model_mixed.onnx` (13 nodes, 0.005 MB, generated with `excluded_nodes: ["relu_stem"]`):
-
-| Aspect | `model_int8.onnx` | `model_mixed.onnx` |
+| Aspect | `7426688` (Before) | `4c8c2b0` (After) |
 |---|---|---|
-| `conv_stem` output | `r1` (`Relu` fused into `Conv`) | `c1` (fusion broken) |
-| Extra Q/DQ inserted | none | `c1_QuantizeLinear`, `c1_DequantizeLinear` |
-| `relu_stem` | fused / absent | present, unquantized, fed by `c1_DequantizeLinear_Output` |
-| `r1` Q/DQ | present | still present (`r1_QuantizeLinear`, `r1_DequantizeLinear`) |
-| `conv_stem`, `conv_head` weights | quantized (`w1_DequantizeLinear`, `w2_DequantizeLinear`) | still quantized |
+| `policy.exclusion_strategy` | implicit (`producer_node`) | `quant_producer` |
+| `excluded_nodes` | `["relu_stem"]` | `["conv_head", "conv_stem"]` |
+| `model_mixed.onnx` node count | **13** (broke `Conv+Relu` fusion; added `c1` Q/DQ) | **3** (clean FP32 graph) |
+| `model_mixed.onnx` size | 0.005 MB (larger than 0.004 MB INT8) | 0.011 MB (full FP32) |
+| `output` drift (INT8 → Mixed) | unmeasured | `0.000173` → **`0.0`** (`MSE 9.2e-05` → **`0.0`**) |
 
-## Appendix B: `models/yolo11n.onnx` Op & Initializer Profile
+## Appendix B: Verified Baseline Runs (`4c8c2b0`, Synthetic Calibration)
 
-- **Op counts (320 total nodes):** `Conv: 88`, `Mul: 79` (77 fed by `Sigmoid` = SiLU), `Sigmoid: 78`, `Concat: 21`, `Add: 16`, `Reshape: 11`, `Split: 10` (all 10 multi-output), `MaxPool: 3`, `Transpose: 3`, `MatMul: 2`, `Softmax: 2`, `Resize: 2`, `Slice: 2`, `Sub: 2`, `Div: 1`.
-- **Output head:** `output0 [1, 84, 8400]` produced by `/model.23/Concat_3` combining `/model.23/Mul_2` (box branch, scaled by float32 initializer `/model.23/Constant_15_output_0 [1, 8400]`) and `/model.23/Sigmoid` (class branch).
-- **Topology flags (from `_build_tensor_topology`):** `is_linear_chain = False`, `fan_out_gt1_tensors = 115`, `fan_in_gt1_nodes = 116`, `multi_output_nodes = 10`.
-- **Initializers:** 181 `FLOAT` (dtype 1), 15 `INT64` (dtype 7 — Split sizes, attention/DFL/head constants).
-- **Unique node output activations:** 331 tensors, `69,021,600` elements = **263.3 MB FP32/batch** (~526.6 MB holding FP32 + QDQ outputs simultaneously).
+| Run | Calib Samples | Runs / Warmup | FP32 p50 / p99 (ms) | INT8 p50 / p99 (ms) | Mixed p50 / p99 (ms) | Sizes FP32 / INT8 / Mixed (MB) | Matched / Scored | Output Drift (INT8 → Mixed) |
+|---|---:|---:|---:|---:|---:|---|---:|---|
+| `runs/smoke` | 32 | 100 / 15 | 0.086 / 0.343 | 0.103 / 0.443 | 0.132 / 0.178 | 0.002 / 0.001 / 0.001 | 1 / 1 | `1e-06` → `1e-06` |
+| `runs/chain` | 32 | 100 / 15 | 0.308 / 4.358 | 0.199 / 0.281 | 0.181 / 0.295 | 0.011 / 0.004 / 0.011 | 2 / 2 | `0.000173` → `0.0` |
+| `runs/yolo11n` | 16 | 50 / 10 | 85.526 / 290.251 | 54.258 / 79.452 | 67.446 / 96.433 | 10.244 / 2.983 / 3.174 | **331 / 331** | `0.001161` → `0.001187` |
 
-## Appendix C: `sensitivity_contract.md` Compliance Matrix
+- **`runs/yolo11n` diagnostics:** `330 dq_trace` + `1 exact` (`output0`); `0` unmapped FP32, `0` unmapped quant, `0` skipped, `0` partial-batch issues; `ignored_tensors`: `weight_dq=178`, `graph_input_dq=1`, `q_output=332`, `pre_q_matched=331`, `augmentation_skipped=0`; wall clock **37.76s**, peak RSS **1,901,124 KB (~1.81 GB)**, `443%` CPU.
+- **`runs/yolo11n` top-5 sensitive tensors (synthetic noise):**
+  1. `/model.23/Sigmoid_output_0` — `drift=0.817916`, `mse=0.0`
+  2. `/model.22/Split_output_0` — `drift=0.236655`, `mse=0.038579`
+  3. `/model.10/m/m.0/ffn/ffn.1/conv/Conv_output_0` — `drift=0.229441`, `mse=0.204909`
+  4. `/model.22/cv1/act/Mul_output_0` — `drift=0.154954`, `mse=0.028399`
+  5. `/model.10/m/m.0/attn/proj/conv/Conv_output_0` — `drift=0.146673`, `mse=0.102673`
+
+## Appendix C: Contract Compliance Matrices
+
+### `sensitivity_contract.md`
 
 | Contract Requirement | Status | Notes |
 |---|---|---|
-| Entry points (`score_layer_sensitivity`, `analyze_layer_sensitivity`) | Compliant | Implemented with backwards-compatible wrapper |
-| Sorted by `(cosine_drift, mse)` desc | Partial | Rounded to 6 decimals before sorting; all-zero tensors inflate drift to `1.0` |
-| Required & optional provenance keys | Compliant | All 9 keys populated in `ranked` rows |
-| Diagnostics schema (`topology`, `summary`, unmapped, skipped, ignored) | Partial | Matches keys; `fan_out_gt1_tensors`/`fan_in_gt1_nodes`/`multi_output_nodes` are ints (contract wording doesn't specify int vs list) |
+| Entry points (`score_layer_sensitivity`, `analyze_layer_sensitivity`, `compute_output_drift`) | Compliant | Backwards-compatible wrappers with `max_probe_batches: int = 8` |
+| Sorted by unrounded `(cosine_drift, mse)` desc | Compliant | Verified by `test_unrounded_sort_preserves_sub_1e6_order` |
+| Required & optional provenance keys | Compliant | All 9 keys populated |
+| Diagnostics schema incl. `partial_batch_issues` & integer topology counts | Compliant | Verified on `yolo11n` (`331/331`) and partial-batch NaN test |
 | Clean up `work_dir/_sensitivity_tmp` in `finally` | Compliant | Verified by `test_temp_dir_cleanup_on_exception` |
 | Include existing `graph.output` tensors | Compliant | Verified by `test_smoke_conv_scores_graph_output` |
-| Block positional fallback on non-linear graphs | Compliant | Logs warning and tags `branched_positional_blocked` |
+| Block positional fallback on non-linear graphs | Compliant | Verified by `test_branched_graph_blocks_positional_fallback` |
 | Filter feeds to session input names | Compliant | Verified by `test_feed_filtering` |
-| Numeric dtype, equal shape, finite `float64` metric guards | Partial | Works when all batches fail; silently drops bad batches when >=1 batch succeeds |
-| No backend/NPU/DFC assumptions in CPU analyzer | Compliant | `hailo_adapter.py` isolated as subprocess bridge |
+| Numeric dtype, equal shape, finite single-pass `float64` + zero-norm guard | Compliant | Verified by `test_all_zero_tensors_have_zero_drift` and `test_dtype_shape_non_finite_guards` |
+| No backend/NPU/DFC assumptions in CPU analyzer | Compliant | `grep -i "hailo\|npu\|dfc"` clean |
+
+### `hailo_worker_contract.md` (`1.0`)
+
+| Contract Requirement | Status | Notes |
+|---|---|---|
+| Env-var / default worker resolution (no hardcoded `/home/user/...`) | Compliant | `HAILO_VENV_PYTHON`, `HAILO_WORKER_SCRIPT`, home/repo defaults |
+| Missing `onnx_path` → `status: "error", error_stage: "io"` | Compliant | Verified by `test_hailo_adapter_contract_paths` |
+| Missing venv/worker → `status: "skipped"` | Compliant | Verified by `test_hailo_adapter_contract_paths` |
+| Subprocess timeout → `status: "error", error_stage: "timeout"` | Compliant | Default `timeout_s=1800`; verified by unit test |
+| Exit `0` with missing HEF → `status: "error", error_stage: "io"` | Compliant | Verified by unit test |
+| Worker JSON parsing (`--json-out` or trailing stdout line) | Compliant | Implemented in `_parse_worker_json` |
+| Actual `scripts/hailo_compile_worker.py` implementation | Pending | Next step (P2) |
