@@ -181,20 +181,29 @@ Following `4c8c2b0`, commit `413fc51` implemented all three phases from the QDQ 
 - **Phase 1 — Calibration & Ground-Truth Accuracy:** Added `letterbox_rgb()` (`--letterbox`) in [calib.py](../../qaas/quant/calib.py) and pure-NumPy held-out COCO `val2017` evaluator [eval_coco_map.py](../../scripts/eval_coco_map.py) (strictly excluding `runs/calib/calib_manifest.json` `image_id`s).
 - **Phase 2 — Upgraded Sensitivity & Policy:** Added single-pass `nmse` / `sqnr_db`, YOLO `box` vs. `class` `head_breakdown` in `compute_output_drift()`, Stage-2 leave-1-out `score_marginal_sensitivity()` in [sensitivity.py](../../qaas/quant/sensitivity.py), generic `detect_yolo_head_tail_nodes()` + `ranking_metric` / `min_mse` / `extra_excluded_nodes` in [policy.py](../../qaas/quant/policy.py), and updated [schema.py](../../qaas/report/schema.py) & [sensitivity_contract.md](../contracts/sensitivity_contract.md).
 - **Phase 3 — Two-Stage Optimizer & WSL2 OOM Fix:** Added [optimizer.py](../../qaas/quant/optimizer.py) and `qaas optimize` in [cli.py](../../qaas/cli.py). During initial validation on a **3.8 GiB WSL2 VM**, ORT's `Entropy` calibrator OOM-killed (`exit 137`) on 64 × `640×640` images; default `DEFAULT_PTQ_RECIPES` now runs 4 memory-safe `MinMax` recipes with `gc.collect()`, gating `Entropy`/`Percentile` behind `--include-histogram-methods`.
-- **Tests:** `.venv/bin/python -m pytest -v tests/` → **36 passed in 2.88s**.
+- **Tests:** `.venv/bin/python -m pytest -v tests/` → **40 passed in 5.79s**.
 
-### Verified Held-Out COCO `val2017` `mAP` (`200` images, excluding `64` calib IDs)
+---
 
-| Model | Variant | `mAP50` | `mAP50-95` | `ΔmAP50 / ΔmAP50-95` | Size (MB) | Composite (↓) |
-|---|---|---:|---:|---:|---:|---:|
-| **`YOLOv8n`** | FP32 (`models/yolov8n.onnx`) | `0.58478` | `0.42652` | — | `12.230` | `0.00000` |
-| **`YOLOv8n`** | Old INT8 (`runs/yolov8n_real/model_int8.onnx`) | `0.00000` | `0.00000` | `-0.58478 / -0.42652` | `3.434` | `0.50240` |
-| **`YOLOv8n`** | Optimized (`runs/yolov8n_opt/model_best.onnx`) | **`0.52361`** | **`0.37634`** | `-0.06117 / -0.05018` | `3.497` | **`0.04378`** |
-| **`YOLO11n`** | FP32 (`models/yolo11n.onnx`) | `0.60693` | `0.44926` | — | `10.244` | `0.00000` |
-| **`YOLO11n`** | Old INT8 (`runs/yolo11n_real/model_int8.onnx`) | `0.00000` | `0.00000` | `-0.60693 / -0.44926` | `2.983` | `0.50491` |
-| **`YOLO11n`** | Optimized (`runs/yolo11n_opt/model_best.onnx`) | **`0.53316`** | **`0.37702`** | `-0.07377 / -0.07224` | `3.151` | **`0.03390`** |
+## Post-`35a6d72` Update: Tier 1 + Tier 2 Accuracy Upgrades
 
-- **Root-cause finding:** Keeping the detected post-`Conv` decode tail in FP32 cut composite drift ~**10–15×** (`0.502 → 0.047` on `YOLOv8n`, `0.502 → 0.034` on `YOLO11n`) and rescued both models from complete `0.000` `mAP` collapse. On `YOLO11n`, ORT logged a **`733.8×`** per-channel bias-scale increase on `model.10.m.0.attn.qkv.conv.weight`, pointing directly to the next accuracy target.
+Analyzing `runs/yolov8n_opt` and `runs/yolo11n_opt` revealed that the **`class` head SQNR (`13.2–13.9 dB`) was ~15 dB worse than `box` (`27.8–28.8 dB`)**, and isolated single-node exclusions broke adjacent QDQ scale alignment. Implementing Tier 1 + Tier 2 resolved this:
+
+- **Tier 1:** Added `a8w8_sym` (`QInt8`/`QInt8`), `a16w8` (`QUInt16`/`QInt8`), `detect_weight_bias_outliers()` (caught `YOLO11n` `/model.10/m/m.0/attn/qkv/conv/Conv` at ratio `5.97e10`), `build_semantic_candidate_groups()` (`outlier:*`, `cls_head_cv3_*`, `*/attn`, SiLU triplets), `patience=3`, and Pareto table output in [policy.py](../../qaas/quant/policy.py), [optimizer.py](../../qaas/quant/optimizer.py), and [cli.py](../../qaas/cli.py).
+- **Tier 2:** Added constant-memory two-pass histogram calibrator [streaming_calib.py](../../qaas/quant/streaming_calib.py) (fixed missing ORT `calibration_method`/`smooth_quant` cache header keys after initial sweep; verified end-to-end with `quantize_static`).
+
+### Verified 500-Image Held-Out COCO `val2017` `mAP` (`v1` vs `v2`)
+
+| Model | Variant | `mAP50` | `mAP50-95` | `ΔmAP50 / ΔmAP50-95` | Size (MB) | Box / Class SQNR |
+|---|---|---:|---:|---:|---:|---|
+| **`YOLOv8n`** | FP32 (`models/yolov8n.onnx`) | `0.53229` | `0.38734` | — | `12.230` | — |
+| **`YOLOv8n`** | `v1` (`a8w8` + head FP32) | `0.48387` | `0.34502` | `-0.04842 / -0.04232` | `3.497` | `28.8 / 13.2 dB` |
+| **`YOLOv8n`** | **`v2`** (`a16w8` + `cv3` FP32) | **`0.53215`** | **`0.38611`** | **`-0.00014 / -0.00123`** | **`4.939`** | **`38.9 / 25.3 dB`** |
+| **`YOLO11n`** | FP32 (`models/yolo11n.onnx`) | `0.57273` | `0.41958` | — | `10.244` | — |
+| **`YOLO11n`** | `v1` (`a8w8` + head FP32) | `0.49439` | `0.34894` | `-0.07834 / -0.07064` | `3.151` | `27.8 / 13.9 dB` |
+| **`YOLO11n`** | **`v2`** (`a16w8` + `attn` FP32) | **`0.56995`** | **`0.41608`** | **`-0.00278 / -0.00350`** | **`3.257`** | **`40.3 / 21.7 dB`** |
+
+- *Portability note:* ORT auto-upgrades opset `17 → 21` for `QUInt16` QDQ nodes—verify 16-bit activation/opset support per target NPU.
 
 ---
 
@@ -202,9 +211,9 @@ Following `4c8c2b0`, commit `413fc51` implemented all three phases from the QDQ 
 
 | Priority | Action | Concrete Target |
 |---|---|---|
-| **P0** | Close remaining `ΔmAP50-95` gap (`-0.050` / `-0.072`) | Test excluding `/model.10/m/m.0/attn/qkv/conv/Conv` on `YOLO11n`, evaluate `A16W8` / `QUInt16` activations, and run `--include-histogram-methods` (`Entropy`/`Percentile`) on a higher-RAM host |
-| **P0** | Scale held-out COCO `val2017` evaluation | Run `scripts/eval_coco_map.py` across `1,000+` (or all `4,936` non-calibration) `val2017` images for tight vendor baselines |
+| **P0** | Re-run streaming `p99.9` recipes | Compare `a8w8_p999` vs `a8w8_minmax` (after `streaming_calib.py` header fix) for pure `A8W8` NPUs |
 | **P1** | Multi-hardware export variants | Produce `simplify=True` folded `yolov8n.onnx` and optional split-head (6-output) variants for Hailo DFC, TI TIDL, Qualcomm QNN, and NVIDIA TensorRT |
+| **P1** | Scale held-out COCO `val2017` evaluation | Run `scripts/eval_coco_map.py` across `1,000+` (or all `4,936` non-calibration) `val2017` images for tight vendor baselines |
 | **P2** | Populate `hailo_venv` & run worker end-to-end | Install Hailo DFC inside `~/hailo_ws/hailo_venv` and run [hailo_compile_worker.py](../../scripts/hailo_compile_worker.py) against `models/yolov8n.onnx` and `models/yolo11n.onnx` |
 | **P2** | Run comparison helper | Add `qaas compare <run_a> <run_b>` to diff `report.json`, `sweep_results.json`, and `eval_map.json` artifacts |
 

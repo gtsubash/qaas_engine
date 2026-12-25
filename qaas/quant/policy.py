@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
-from collections import deque
+from collections import defaultdict, deque
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import onnx
+from onnx import numpy_helper
 
 _HEAD_TAIL_OPS = frozenset(
     {"Concat", "Mul", "Div", "Sub", "Add", "Slice", "Reshape", "Transpose", "Softmax", "Sigmoid"}
@@ -153,6 +155,166 @@ def build_mixed_precision_policy(
     if extra_excluded_nodes:
         policy["extra_excluded_nodes"] = [n for n in extra_excluded_nodes if n in real_node_names]
     return policy
+
+
+def detect_weight_bias_outliers(
+    fp32_model_path: str | Path,
+    *,
+    fp32_model: onnx.ModelProto | None = None,
+    bias_ratio_threshold: float = 1000.0,
+    channel_range_threshold: float = 1000.0,
+) -> list[dict[str, Any]]:
+    """Detects Conv/Gemm layers with extreme per-channel weight-range or bias/weight-scale ratios.
+
+    Mirrors ORT's internal bias-scale adjustment heuristic that catches dead-channel weights
+    (e.g., `model.10.m.0.attn.qkv.conv` on YOLO11n with ratio ~5.8e10).
+    """
+    model = fp32_model if fp32_model is not None else onnx.load(str(fp32_model_path))
+    inits = {i.name: numpy_helper.to_array(i) for i in model.graph.initializer if i.name}
+
+    flagged: list[dict[str, Any]] = []
+    for node in model.graph.node:
+        if node.op_type not in {"Conv", "Gemm"} or not node.name or len(node.input) < 2:
+            continue
+        w = inits.get(node.input[1])
+        if w is None or not np.issubdtype(w.dtype, np.floating) or w.ndim < 2:
+            continue
+        w_abs = np.abs(w.astype(np.float64))
+        axes = tuple(range(1, w_abs.ndim))
+        ch_max = np.max(w_abs, axis=axes)
+        nonzero = ch_max[ch_max > 0.0]
+        if nonzero.size == 0:
+            continue
+        max_ch = float(np.max(nonzero))
+        min_ch = float(np.min(nonzero))
+        ch_range_ratio = max_ch / (min_ch + 1e-18)
+
+        bias_scale_ratio = 0.0
+        if len(node.input) >= 3:
+            b = inits.get(node.input[2])
+            if b is not None and np.issubdtype(b.dtype, np.floating) and b.shape == ch_max.shape:
+                b_abs = np.abs(b.astype(np.float64))
+                valid = ch_max > 0.0
+                if np.any(valid):
+                    bias_scale_ratio = float(
+                        np.max(b_abs[valid] / ((ch_max[valid] / 127.0) + 1e-18))
+                    )
+
+        if bias_scale_ratio >= bias_ratio_threshold or ch_range_ratio >= channel_range_threshold:
+            flagged.append(
+                {
+                    "node": node.name,
+                    "op_type": node.op_type,
+                    "bias_scale_ratio": round(bias_scale_ratio, 3),
+                    "channel_range_ratio": round(ch_range_ratio, 3),
+                    "min_channel_weight_max": min_ch,
+                    "max_channel_weight_max": max_ch,
+                }
+            )
+    flagged.sort(
+        key=lambda r: (r["bias_scale_ratio"], r["channel_range_ratio"]),
+        reverse=True,
+    )
+    return flagged
+
+
+def build_semantic_candidate_groups(
+    fp32_model_path: str | Path,
+    sensitivity_rows: list[dict[str, Any]],
+    *,
+    fp32_model: onnx.ModelProto | None = None,
+    base_excluded_nodes: list[str] | None = None,
+    outlier_nodes: list[dict[str, Any]] | None = None,
+    ranking_metric: str = "nmse",
+    max_groups: int = 8,
+) -> list[dict[str, Any]]:
+    """Builds coherent block-level exclusion groups (outliers, class head, attention, SiLU triplets)."""
+    model = fp32_model if fp32_model is not None else onnx.load(str(fp32_model_path))
+    base_set = set(base_excluded_nodes or [])
+
+    node_by_name: dict[str, onnx.NodeProto] = {}
+    producer_by_tensor: dict[str, onnx.NodeProto] = {}
+    for node in model.graph.node:
+        if node.name:
+            node_by_name[node.name] = node
+        for out_name in node.output:
+            if out_name:
+                producer_by_tensor[out_name] = node
+
+    groups: list[dict[str, Any]] = []
+    seen_sigs: set[tuple[str, ...]] = set()
+
+    def _add_group(name: str, nodes: list[str], source: str) -> None:
+        filtered = [n for n in dict.fromkeys(nodes) if n in node_by_name and n not in base_set]
+        if not filtered:
+            return
+        sig = tuple(sorted(filtered))
+        if sig in seen_sigs:
+            return
+        seen_sigs.add(sig)
+        groups.append({"name": name, "nodes": filtered, "source": source})
+
+    # 1. Top weight/bias scale outliers (single node + immediate SiLU partner if present).
+    outliers = (
+        outlier_nodes
+        if outlier_nodes is not None
+        else detect_weight_bias_outliers(fp32_model_path, fp32_model=model)
+    )
+    if outliers:
+        top_out = outliers[0]["node"]
+        _add_group(f"outlier:{top_out}", [top_out], "weight_bias_outlier")
+
+    # 2. Semantic architectural blocks: classification head (`cv3`) and attention (`attn`) blocks.
+    cv3_convs = [
+        n.name
+        for n in model.graph.node
+        if n.name and "/cv3" in n.name and n.op_type == "Conv"
+    ]
+    if cv3_convs:
+        _add_group("block:cls_head_cv3_convs", cv3_convs, "semantic_block")
+    cv3_all = [n.name for n in model.graph.node if n.name and "/cv3" in n.name]
+    if cv3_all:
+        _add_group("block:cls_head_cv3_all", cv3_all, "semantic_block")
+
+    attn_by_prefix: dict[str, list[str]] = defaultdict(list)
+    for n in model.graph.node:
+        if n.name and "/attn/" in n.name:
+            prefix = n.name.split("/attn/", 1)[0] + "/attn"
+            attn_by_prefix[prefix].append(n.name)
+    for prefix, nodes in sorted(attn_by_prefix.items()):
+        _add_group(f"block:{prefix}", nodes, "semantic_block")
+
+    # 3. Remaining top sensitivity rows expanded to SiLU triplets (Conv -> Sigmoid -> Mul).
+    ordered_rows = sorted(
+        sensitivity_rows, key=lambda r: _sort_key_for_metric(r, ranking_metric), reverse=True
+    )
+    for row in ordered_rows:
+        if len(groups) >= max_groups:
+            break
+        node_name = row.get("quant_producer_node") or row.get("producer_node")
+        if not node_name or node_name not in node_by_name or node_name in base_set:
+            continue
+        node = node_by_name[node_name]
+        members = [node_name]
+        if node.op_type == "Mul" and len(node.input) >= 2:
+            for inp in node.input:
+                pred = producer_by_tensor.get(inp)
+                if pred is not None and pred.op_type == "Sigmoid" and pred.name:
+                    members.append(pred.name)
+                    if pred.input:
+                        conv_p = producer_by_tensor.get(pred.input[0])
+                        if conv_p is not None and conv_p.op_type == "Conv" and conv_p.name:
+                            members.append(conv_p.name)
+        elif node.op_type == "Sigmoid" and node.input:
+            conv_p = producer_by_tensor.get(node.input[0])
+            if conv_p is not None and conv_p.op_type == "Conv" and conv_p.name:
+                members.append(conv_p.name)
+        if len(members) > 1:
+            _add_group(f"silu:{node_name}", members, "silu_triplet")
+        else:
+            _add_group(f"node:{node_name}", members, "sensitivity_row")
+
+    return groups[:max_groups]
 
 
 def save_policy(policy: dict[str, Any], out_path: str | Path) -> Path:

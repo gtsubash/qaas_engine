@@ -16,7 +16,13 @@ from rich.table import Table
 from qaas.analyzer.graph_info import analyze_onnx
 from qaas.backends.ort_runner import OrtRunner
 from qaas.quant.calib import DictCalibrationDataReader, load_calib_batches_with_meta
-from qaas.quant.optimizer import DEFAULT_PTQ_RECIPES, HISTOGRAM_PTQ_RECIPES, optimize_qdq_model
+from qaas.quant.optimizer import (
+    A16W8_PTQ_RECIPES,
+    DEFAULT_PTQ_RECIPES,
+    HISTOGRAM_PTQ_RECIPES,
+    STREAMING_PERCENTILE_RECIPES,
+    optimize_qdq_model,
+)
 from qaas.quant.policy import build_mixed_precision_policy, detect_yolo_head_tail_nodes, save_policy
 from qaas.quant.sensitivity import analyze_layer_sensitivity, compute_output_drift
 from qaas.report.schema import write_diff_report
@@ -289,6 +295,18 @@ def optimize(
     include_histogram_methods: bool = typer.Option(
         False, help="Also sweep Entropy/Percentile (high RAM on 640x640; avoid on <=4GB WSL2 VMs)"
     ),
+    include_a16w8: bool = typer.Option(
+        True, help="Include A16W8 (QUInt16 act / QInt8 wt) PTQ recipes"
+    ),
+    include_streaming_percentile: bool = typer.Option(
+        True, help="Include constant-memory streaming p99.9 clipping recipes"
+    ),
+    block_grouping: bool = typer.Option(
+        True, help="Use coherent block/SiLU/outlier exclusion groups in Stage 3"
+    ),
+    patience: int = typer.Option(
+        3, min=1, help="Consecutive rejected candidates before stopping greedy loop"
+    ),
     runs: int = typer.Option(50, min=1, help="Benchmark iterations for FP32 vs best model"),
     warmup: int = typer.Option(10, min=0, help="Warmup iterations for benchmarking"),
     threads: int = typer.Option(4, min=0, help="ORT intra-op thread count (0 = ORT default)"),
@@ -308,7 +326,12 @@ def optimize(
     )
     op_filter = {s.strip() for s in exclude_op_types.split(",") if s.strip()} or None
 
-    recipes = DEFAULT_PTQ_RECIPES + (HISTOGRAM_PTQ_RECIPES if include_histogram_methods else ())
+    recipes = (
+        DEFAULT_PTQ_RECIPES
+        + (A16W8_PTQ_RECIPES if include_a16w8 else ())
+        + (STREAMING_PERCENTILE_RECIPES if include_streaming_percentile else ())
+        + (HISTOGRAM_PTQ_RECIPES if include_histogram_methods else ())
+    )
     if include_histogram_methods:
         console.print(
             "[yellow]Warning:[/yellow] Histogram methods (Entropy/Percentile) require substantial RAM for 640x640 models."
@@ -326,6 +349,8 @@ def optimize(
         exclude_op_types=op_filter,
         ranking_metric=ranking_metric,
         output_chunk_size=output_chunk_size,
+        patience=patience,
+        block_grouping=block_grouping,
         fp32_model=fp32_model,
     )
 

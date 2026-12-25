@@ -7,7 +7,7 @@ Hardware-agnostic **Quantization-as-a-Service (QaaS)** engine for ONNX graph ins
 - **ONNX Graph Analysis (`qaas analyze`):** Inspects IR version, opsets, initializer weight size, input shapes/dynamic axes, top ops, and risky ops (`Einsum`, `GridSample`, `NonMaxSuppression`, `Loop`, `If`, `ScatterND`, `Resize`).
 - **Topology-Safe QDQ Sensitivity Profiling:** Scores intermediate activations in single-pass `float64` (`cosine_drift`, `mse`, `nmse`, `sqnr_db`) on CPU ONNX Runtime (`ORT_DISABLE_ALL`), tracing transparently across `QuantizeLinear`/`DequantizeLinear` with 3-tier matching (`exact` → `dq_trace` → `linear_positional`, blocked on non-linear graphs like `yolo11n.onnx`) and YOLO `head_breakdown` (`box` vs `class` channels).
 - **Fusion-Safe Mixed-Precision Policy:** Defaults to `quant_producer` resolution so fused activations (e.g., `Relu` fused into `Conv`) exclude the compute op instead of breaking fusion, with metric-aware sorting (`--ranking-metric`), `--min-mse`, `--exclude-op-types`, `--prefer-fp32-producer`, and `--exclude-head-tail` (keeps detected post-`Conv` YOLO decode tail nodes in FP32).
-- **Two-Stage QDQ Optimizer (`qaas optimize`):** Sweeps 4 memory-safe `MinMax` recipes (`per-tensor`/`per-channel` × `head-FP32`, with opt-in `--include-histogram-methods` for `Entropy`/`Percentile`), selects a Stage-1 candidate pool via cumulative sensitivity, and runs a greedy leave-1-out marginal loop (`score_marginal_sensitivity`) with revert-on-regression.
+- **Two-Stage QDQ Optimizer (`qaas optimize`):** Sweeps memory-safe `A8W8` (`QUInt8` & symmetric `QInt8`), `A16W8` (`QUInt16`/`QInt8`), and constant-memory streaming `p99.9` recipes (`streaming_calib.py`, with opt-in `--include-histogram-methods` for `Entropy`/`Percentile`), detects weight/bias scale outliers automatically, and runs a block-level greedy loop (`cv3` class head, `attn` blocks, SiLU triplets) with `patience=3` and revert-on-regression.
 - **Deterministic Calibration & Letterbox Preprocessing:** Builds stratified `(brightness, density)` × COCO category calibration sets with 64-bit dHash deduplication, post-copy `PIL.Image.verify()`, and SHA-256 manifests (`scripts/sample_calib.py`), with optional aspect-preserving `--letterbox` preprocessing (`qaas/quant/calib.py`).
 - **Pure-NumPy COCO Evaluation:** Evaluates held-out COCO `val2017` `mAP50` / `mAP50-95` across multiple ONNX variants (`scripts/eval_coco_map.py`) while strictly excluding calibration `image_id` entries from `--exclude-manifest`.
 - **Thread-Pinned WSL2 Benchmarking & Diff Reports:** Reports `min`/`mean`/`std`/`p50`/`p95`/`p99`/`iqr`, artifact sizes, calibration provenance, diagnostics summary, and end-to-end output drift (`cosine_drift`, `mse`, `nmse`, `sqnr_db`, `[box]`/`[class]`).
@@ -64,9 +64,10 @@ qaas_engine/
 │   ├── analyzer/graph_info.py  # ONNX checker, opset/shape/risky-op summary
 │   ├── quant/
 │   │   ├── calib.py            # Calibration loader, letterbox_rgb & synthetic fallback
+│   │   ├── streaming_calib.py  # Constant-memory two-pass streaming percentile cache builder
 │   │   ├── sensitivity.py      # QDQ tracing, topology, nmse/sqnr, head breakdown, marginal scorer
-│   │   ├── policy.py           # Fusion-safe policy, head-tail detection & metric filtering
-│   │   └── optimizer.py        # PTQ recipe sweep + greedy marginal mixed-precision loop
+│   │   ├── policy.py           # Fusion-safe policy, outliers, head-tail & block groups
+│   │   └── optimizer.py        # A8W8/A16W8/streaming sweep + block-level greedy loop
 │   ├── backends/
 │   │   ├── base.py             # TargetBackend protocol & BenchmarkResult schema
 │   │   ├── ort_runner.py       # Thread-pinned CPU ORT latency benchmarking
@@ -81,7 +82,8 @@ qaas_engine/
 │   ├── test_sensitivity_mapping.py
 │   ├── test_hardening.py
 │   ├── test_qdq_phases.py
-│   └── test_gaps_fixes.py
+│   ├── test_gaps_fixes.py
+│   └── test_accuracy_upgrades.py
 ├── docs/
 │   ├── design.md               # Living technical design document
 │   ├── contracts/
@@ -223,6 +225,10 @@ If `calib_imgs/` is empty or missing, `qaas run` logs an explicit warning and fa
 | `--ranking-metric` | `nmse` | Stage-1 metric: `cosine`, `mse`, `nmse`, or `sqnr` |
 | `--exclude-op-types` | `""` | Comma-separated op-type allowlist for candidates |
 | `--include-histogram-methods` | `False` | Also sweep `Entropy`/`Percentile` (high RAM on `640×640`; avoid on `<= 4 GiB` WSL2 VMs) |
+| `--include-a16w8` | `True` | Include `A16W8` (`QUInt16` act / `QInt8` wt) PTQ recipes |
+| `--include-streaming-percentile` | `True` | Include constant-memory streaming `p99.9` clipping recipes |
+| `--block-grouping` | `True` | Use coherent block/SiLU/outlier exclusion groups in Stage 3 |
+| `--patience` | `3` | Consecutive rejected candidates before stopping greedy loop |
 | `--runs` | `50` | Benchmark iterations for FP32 vs. best model |
 | `--warmup` | `10` | Warmup iterations for benchmarking |
 | `--threads` | `4` | ORT `intra_op_num_threads` (`0` = ORT default) |
@@ -268,18 +274,20 @@ If `calib_imgs/` is empty or missing, `qaas run` logs an explicit warning and fa
 
 > Note: `runs/yolo11n_real` and `runs/yolov8n_real` predate `--letterbox`, `nmse`/`sqnr_db`, `--exclude-head-tail`, and `qaas optimize`.
 
-### Two-Stage Optimizer & Held-Out COCO `val2017` `mAP` (`200` images, excluding `64` calib IDs)
+### Two-Stage Optimizer & Held-Out COCO `val2017` `mAP` (`500` images, excluding `64` calib IDs)
 
-| Model | Variant | `mAP50` | `mAP50-95` | `ΔmAP50 / ΔmAP50-95` | Size (MB) | Composite (↓) |
-|---|---|---:|---:|---:|---:|---:|
-| **`YOLOv8n`** | FP32 (`models/yolov8n.onnx`) | `0.58478` | `0.42652` | — | `12.230` | `0.00000` |
-| **`YOLOv8n`** | Old INT8 (`runs/yolov8n_real/model_int8.onnx`) | `0.00000` | `0.00000` | `-0.58478 / -0.42652` | `3.434` | `0.50240` |
-| **`YOLOv8n`** | Optimized (`runs/yolov8n_opt/model_best.onnx`) | **`0.52361`** | **`0.37634`** | `-0.06117 / -0.05018` | `3.497` | **`0.04378`** |
-| **`YOLO11n`** | FP32 (`models/yolo11n.onnx`) | `0.60693` | `0.44926` | — | `10.244` | `0.00000` |
-| **`YOLO11n`** | Old INT8 (`runs/yolo11n_real/model_int8.onnx`) | `0.00000` | `0.00000` | `-0.60693 / -0.44926` | `2.983` | `0.50491` |
-| **`YOLO11n`** | Optimized (`runs/yolo11n_opt/model_best.onnx`) | **`0.53316`** | **`0.37702`** | `-0.07377 / -0.07224` | `3.151` | **`0.03390`** |
+| Model | Variant | `mAP50` | `mAP50-95` | `ΔmAP50 / ΔmAP50-95` | Size (MB) | Box / Class SQNR |
+|---|---|---:|---:|---:|---:|---|
+| **`YOLOv8n`** | FP32 (`models/yolov8n.onnx`) | `0.53229` | `0.38734` | — | `12.230` | — |
+| **`YOLOv8n`** | `v1` (`a8w8` + head FP32, `runs/yolov8n_opt`) | `0.48387` | `0.34502` | `-0.04842 / -0.04232` | `3.497` | `28.8 / 13.2 dB` |
+| **`YOLOv8n`** | **`v2`** (`a16w8` + `cv3` FP32, `runs/yolov8n_v2`) | **`0.53215`** | **`0.38611`** | **`-0.00014 / -0.00123`** | **`4.939`** | **`38.9 / 25.3 dB`** |
+| **`YOLO11n`** | FP32 (`models/yolo11n.onnx`) | `0.57273` | `0.41958` | — | `10.244` | — |
+| **`YOLO11n`** | `v1` (`a8w8` + head FP32, `runs/yolo11n_opt`) | `0.49439` | `0.34894` | `-0.07834 / -0.07064` | `3.151` | `27.8 / 13.9 dB` |
+| **`YOLO11n`** | **`v2`** (`a16w8` + `attn` FP32, `runs/yolo11n_v2`) | **`0.56995`** | **`0.41608`** | **`-0.00278 / -0.00350`** | **`3.257`** | **`40.3 / 21.7 dB`** |
 
-On `YOLO11n`, `model_best.onnx` also beat FP32 latency (`p50=57.499 ms` vs. `81.983 ms`); ORT logged a `733.8×` per-channel bias-scale increase on `model.10.m.0.attn.qkv.conv.weight`, pointing directly to the next accuracy-recovery target.
+- **`YOLOv8n` `v2`** retains **99.97%** of FP32 `mAP50` and **99.68%** of `mAP50-95` at **2.48× smaller size**.
+- **`YOLO11n` `v2`** retains **99.51%** of FP32 `mAP50` and **99.17%** of `mAP50-95` at **3.15× smaller size**; `detect_weight_bias_outliers` automatically flagged `/model.10/m/m.0/attn/qkv/conv/Conv` (ratio `5.97e10`).
+- *Portability note:* ORT auto-upgrades opset `17 → 21` for `QUInt16` QDQ nodes—verify 16-bit activation/opset support per target NPU. *(Earlier `200`-image `model_int8.onnx` without head FP32 collapsed to `0.00000 mAP50`.)*
 
 ---
 
@@ -307,15 +315,15 @@ Hailo Dataflow Compiler (DFC) dependencies live in a separate Python environment
 ./scripts/agy_sensitivity.sh verify
 ```
 
-Current suite status: **36 passed in 2.88s**.
+Current suite status: **40 passed in 5.79s**.
 
 ---
 
 ## Next Steps
 
-1. **Close remaining `ΔmAP50-95` gap (`-0.050` / `-0.072`):** Test excluding `/model.10/m/m.0/attn/qkv/conv/Conv` on `YOLO11n`, evaluate `A16W8` / `QUInt16` activations, and run `--include-histogram-methods` (`Entropy`/`Percentile`) on a higher-RAM host.
-2. **Scale held-out COCO `val2017` evaluation:** Evaluate `1,000+` (or all `4,936` non-calibration) `val2017` images before cross-vendor handoff.
-3. **Prepare multi-hardware exports:** Generate `simplify=True` folded `yolov8n.onnx` and optional split-head (6-output) variants for Hailo, TI TIDL, Qualcomm QNN, and NVIDIA TensorRT.
+1. **Re-run streaming `p99.9` recipes:** Compare `a8w8_p999` vs `a8w8_minmax` (now that `streaming_calib.py` includes ORT `calibration_method`/`smooth_quant` headers) for NPUs requiring pure `A8W8`.
+2. **Prepare multi-hardware exports:** Generate `simplify=True` folded `yolov8n.onnx` and optional split-head (6-output) variants for Hailo, TI TIDL, Qualcomm QNN, and NVIDIA TensorRT (confirming opset 21 / `QUInt16` support per target).
+3. **Scale held-out COCO `val2017` evaluation:** Evaluate `1,000+` (or all `4,936` non-calibration) `val2017` images before cross-vendor handoff.
 4. **Run Hailo worker in `hailo_venv`:** Install Hailo DFC inside `~/hailo_ws/hailo_venv` and run [scripts/hailo_compile_worker.py](scripts/hailo_compile_worker.py) against `models/yolov8n.onnx` and `models/yolo11n.onnx`.
 5. **Add run comparison helper:** Add `qaas compare <run_a> <run_b>` to diff `report.json`, `sweep_results.json`, and `eval_map.json`.
 
