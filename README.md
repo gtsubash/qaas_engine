@@ -7,7 +7,7 @@ Hardware-agnostic **Quantization-as-a-Service (QaaS)** engine for ONNX graph ins
 - **ONNX Graph Analysis (`qaas analyze`):** Inspects IR version, opsets, initializer weight size, input shapes/dynamic axes, top ops, and risky ops (`Einsum`, `GridSample`, `NonMaxSuppression`, `Loop`, `If`, `ScatterND`, `Resize`).
 - **Topology-Safe QDQ Sensitivity Profiling:** Scores intermediate activations in single-pass `float64` (`cosine_drift`, `mse`, `nmse`, `sqnr_db`) on CPU ONNX Runtime (`ORT_DISABLE_ALL`), tracing transparently across `QuantizeLinear`/`DequantizeLinear` with 3-tier matching (`exact` → `dq_trace` → `linear_positional`, blocked on non-linear graphs like `yolo11n.onnx`) and YOLO `head_breakdown` (`box` vs `class` channels).
 - **Fusion-Safe Mixed-Precision Policy:** Defaults to `quant_producer` resolution so fused activations (e.g., `Relu` fused into `Conv`) exclude the compute op instead of breaking fusion, with metric-aware sorting (`--ranking-metric`), `--min-mse`, `--exclude-op-types`, `--prefer-fp32-producer`, and `--exclude-head-tail` (keeps detected post-`Conv` YOLO decode tail nodes in FP32).
-- **Two-Stage QDQ Optimizer (`qaas optimize`):** Sweeps 5 PTQ recipes (`MinMax` per-tensor/per-channel/head-FP32, `Entropy` per-channel, `Percentile` per-channel), selects a Stage-1 candidate pool via cumulative sensitivity, and runs a greedy leave-1-out marginal loop (`score_marginal_sensitivity`) with revert-on-regression.
+- **Two-Stage QDQ Optimizer (`qaas optimize`):** Sweeps 4 memory-safe `MinMax` recipes (`per-tensor`/`per-channel` × `head-FP32`, with opt-in `--include-histogram-methods` for `Entropy`/`Percentile`), selects a Stage-1 candidate pool via cumulative sensitivity, and runs a greedy leave-1-out marginal loop (`score_marginal_sensitivity`) with revert-on-regression.
 - **Deterministic Calibration & Letterbox Preprocessing:** Builds stratified `(brightness, density)` × COCO category calibration sets with 64-bit dHash deduplication, post-copy `PIL.Image.verify()`, and SHA-256 manifests (`scripts/sample_calib.py`), with optional aspect-preserving `--letterbox` preprocessing (`qaas/quant/calib.py`).
 - **Pure-NumPy COCO Evaluation:** Evaluates held-out COCO `val2017` `mAP50` / `mAP50-95` across multiple ONNX variants (`scripts/eval_coco_map.py`) while strictly excluding calibration `image_id` entries from `--exclude-manifest`.
 - **Thread-Pinned WSL2 Benchmarking & Diff Reports:** Reports `min`/`mean`/`std`/`p50`/`p95`/`p99`/`iqr`, artifact sizes, calibration provenance, diagnostics summary, and end-to-end output drift (`cosine_drift`, `mse`, `nmse`, `sqnr_db`, `[box]`/`[class]`).
@@ -44,7 +44,7 @@ flowchart LR
     M --> N
     N --> O["report.json + report.md"]
 
-    C --> OPT["optimize_qdq_model\n(optimizer.py: 5-recipe sweep\n+ score_marginal_sensitivity)"]
+    C --> OPT["optimize_qdq_model\n(optimizer.py: 4-recipe sweep\n+ score_marginal_sensitivity)"]
     A --> OPT
     OPT --> OPT_OUT["model_best.onnx + policy_best.json\n+ sweep_results.json + optimization_report.md"]
 
@@ -218,6 +218,7 @@ If `calib_imgs/` is empty or missing, `qaas run` logs an explicit warning and fa
 | `--target-composite` | `0.0` | Early-stop composite drift target |
 | `--ranking-metric` | `nmse` | Stage-1 metric: `cosine`, `mse`, `nmse`, or `sqnr` |
 | `--exclude-op-types` | `""` | Comma-separated op-type allowlist for candidates |
+| `--include-histogram-methods` | `False` | Also sweep `Entropy`/`Percentile` (high RAM on `640×640`; avoid on `<= 4 GiB` WSL2 VMs) |
 | `--runs` | `50` | Benchmark iterations for FP32 vs. best model |
 | `--warmup` | `10` | Warmup iterations for benchmarking |
 | `--threads` | `4` | ORT `intra_op_num_threads` (`0` = ORT default) |
@@ -263,6 +264,19 @@ If `calib_imgs/` is empty or missing, `qaas run` logs an explicit warning and fa
 
 > Note: `runs/yolo11n_real` and `runs/yolov8n_real` predate `--letterbox`, `nmse`/`sqnr_db`, `--exclude-head-tail`, and `qaas optimize`.
 
+### Two-Stage Optimizer & Held-Out COCO `val2017` `mAP` (`200` images, excluding `64` calib IDs)
+
+| Model | Variant | `mAP50` | `mAP50-95` | `ΔmAP50 / ΔmAP50-95` | Size (MB) | Composite (↓) |
+|---|---|---:|---:|---:|---:|---:|
+| **`YOLOv8n`** | FP32 (`models/yolov8n.onnx`) | `0.58478` | `0.42652` | — | `12.230` | `0.00000` |
+| **`YOLOv8n`** | Old INT8 (`runs/yolov8n_real/model_int8.onnx`) | `0.00000` | `0.00000` | `-0.58478 / -0.42652` | `3.434` | `0.50240` |
+| **`YOLOv8n`** | Optimized (`runs/yolov8n_opt/model_best.onnx`) | **`0.52361`** | **`0.37634`** | `-0.06117 / -0.05018` | `3.497` | **`0.04378`** |
+| **`YOLO11n`** | FP32 (`models/yolo11n.onnx`) | `0.60693` | `0.44926` | — | `10.244` | `0.00000` |
+| **`YOLO11n`** | Old INT8 (`runs/yolo11n_real/model_int8.onnx`) | `0.00000` | `0.00000` | `-0.60693 / -0.44926` | `2.983` | `0.50491` |
+| **`YOLO11n`** | Optimized (`runs/yolo11n_opt/model_best.onnx`) | **`0.53316`** | **`0.37702`** | `-0.07377 / -0.07224` | `3.151` | **`0.03390`** |
+
+On `YOLO11n`, `model_best.onnx` also beat FP32 latency (`p50=57.499 ms` vs. `81.983 ms`); ORT logged a `733.8×` per-channel bias-scale increase on `model.10.m.0.attn.qkv.conv.weight`, pointing directly to the next accuracy-recovery target.
+
 ---
 
 ## Hailo DFC Worker Isolation
@@ -288,7 +302,17 @@ Hailo Dataflow Compiler (DFC) dependencies live in a separate Python environment
 ./scripts/agy_sensitivity.sh verify
 ```
 
-Current suite status: **27 passed in 3.32s**.
+Current suite status: **27 passed in 2.54s**.
+
+---
+
+## Next Steps
+
+1. **Close remaining `ΔmAP50-95` gap (`-0.050` / `-0.072`):** Test excluding `/model.10/m/m.0/attn/qkv/conv/Conv` on `YOLO11n`, evaluate `A16W8` / `QUInt16` activations, and run `--include-histogram-methods` (`Entropy`/`Percentile`) on a higher-RAM host.
+2. **Scale held-out COCO `val2017` evaluation:** Evaluate `1,000+` (or all `4,936` non-calibration) `val2017` images before cross-vendor handoff.
+3. **Prepare multi-hardware exports:** Generate `simplify=True` folded `yolov8n.onnx` and optional split-head (6-output) variants for Hailo, TI TIDL, Qualcomm QNN, and NVIDIA TensorRT.
+4. **Harden memory & diagnostics:** Chunk intermediate fetches in `analyze_layer_sensitivity()`, deduplicate `quant_stripped.fan_out_gt1_tensors`, and add `qaas compare <run_a> <run_b>`.
+5. **Implement Hailo worker:** Build `scripts/hailo_compile_worker.py` in isolated `hailo_venv` conforming to [hailo_worker_contract.md](docs/contracts/hailo_worker_contract.md).
 
 ---
 

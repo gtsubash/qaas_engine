@@ -1,8 +1,9 @@
 # `qaas_engine` Architectural & Code Review
 
 - **Date:** 2026-12-25
-- **Commit Reviewed:** `4c8c2b0` (`main` / `origin/main` — *Harden sensitivity, policy, CLI, OrtRunner, and Hailo IPC contract*; prior review baseline: `7426688`)
-- **Mode:** Post-hardening review & `yolo11n.onnx` baseline audit
+- **Commit Reviewed:** `413fc51` + WSL2 memory-safe optimizer fix (`qaas/quant/optimizer.py`, `qaas/cli.py`); prior review baselines: `4c8c2b0`, `7426688`
+- **Mode:** Post-Phase-1–3 architecture review & empirical COCO `mAP` audit
+- **Living Design Doc:** [design.md](../design.md)
 - **Contract / Skill References:**
   - [sensitivity_contract.md](../contracts/sensitivity_contract.md) (31 lines)
   - [hailo_worker_contract.md](../contracts/hailo_worker_contract.md) (49 lines)
@@ -172,16 +173,40 @@ flowchart TD
 
 ---
 
-## 4. Prioritized Next Steps (Post-`4c8c2b0`)
+## Post-`413fc51` Update: Phases 1–3 Implemented & Validated
+
+Following `4c8c2b0`, commit `413fc51` implemented all three phases from the QDQ optimization roadmap (plus the WSL2 memory-safe `MinMax`-default fix on top of `413fc51`):
+
+- **Phase 1 — Calibration & Ground-Truth Accuracy:** Added `letterbox_rgb()` (`--letterbox`) in [calib.py](../../qaas/quant/calib.py) and pure-NumPy held-out COCO `val2017` evaluator [eval_coco_map.py](../../scripts/eval_coco_map.py) (strictly excluding `runs/calib/calib_manifest.json` `image_id`s).
+- **Phase 2 — Upgraded Sensitivity & Policy:** Added single-pass `nmse` / `sqnr_db`, YOLO `box` vs. `class` `head_breakdown` in `compute_output_drift()`, Stage-2 leave-1-out `score_marginal_sensitivity()` in [sensitivity.py](../../qaas/quant/sensitivity.py), generic `detect_yolo_head_tail_nodes()` + `ranking_metric` / `min_mse` / `extra_excluded_nodes` in [policy.py](../../qaas/quant/policy.py), and updated [schema.py](../../qaas/report/schema.py) & [sensitivity_contract.md](../contracts/sensitivity_contract.md).
+- **Phase 3 — Two-Stage Optimizer & WSL2 OOM Fix:** Added [optimizer.py](../../qaas/quant/optimizer.py) and `qaas optimize` in [cli.py](../../qaas/cli.py). During initial validation on a **3.8 GiB WSL2 VM**, ORT's `Entropy` calibrator OOM-killed (`exit 137`) on 64 × `640×640` images; default `DEFAULT_PTQ_RECIPES` now runs 4 memory-safe `MinMax` recipes with `gc.collect()`, gating `Entropy`/`Percentile` behind `--include-histogram-methods`.
+- **Tests:** `.venv/bin/python -m pytest -q tests/` → **27 passed in 2.54s**.
+
+### Verified Held-Out COCO `val2017` `mAP` (`200` images, excluding `64` calib IDs)
+
+| Model | Variant | `mAP50` | `mAP50-95` | `ΔmAP50 / ΔmAP50-95` | Size (MB) | Composite (↓) |
+|---|---|---:|---:|---:|---:|---:|
+| **`YOLOv8n`** | FP32 (`models/yolov8n.onnx`) | `0.58478` | `0.42652` | — | `12.230` | `0.00000` |
+| **`YOLOv8n`** | Old INT8 (`runs/yolov8n_real/model_int8.onnx`) | `0.00000` | `0.00000` | `-0.58478 / -0.42652` | `3.434` | `0.50240` |
+| **`YOLOv8n`** | Optimized (`runs/yolov8n_opt/model_best.onnx`) | **`0.52361`** | **`0.37634`** | `-0.06117 / -0.05018` | `3.497` | **`0.04378`** |
+| **`YOLO11n`** | FP32 (`models/yolo11n.onnx`) | `0.60693` | `0.44926` | — | `10.244` | `0.00000` |
+| **`YOLO11n`** | Old INT8 (`runs/yolo11n_real/model_int8.onnx`) | `0.00000` | `0.00000` | `-0.60693 / -0.44926` | `2.983` | `0.50491` |
+| **`YOLO11n`** | Optimized (`runs/yolo11n_opt/model_best.onnx`) | **`0.53316`** | **`0.37702`** | `-0.07377 / -0.07224` | `3.151` | **`0.03390`** |
+
+- **Root-cause finding:** Keeping the detected post-`Conv` decode tail in FP32 cut composite drift ~**10–15×** (`0.502 → 0.047` on `YOLOv8n`, `0.502 → 0.034` on `YOLO11n`) and rescued both models from complete `0.000` `mAP` collapse. On `YOLO11n`, ORT logged a **`733.8×`** per-channel bias-scale increase on `model.10.m.0.attn.qkv.conv.weight`, pointing directly to the next accuracy target.
+
+---
+
+## 4. Prioritized Next Steps (Post-`413fc51`)
 
 | Priority | Action | Concrete Target |
 |---|---|---|
-| **P0** | Populate real calibration set & add letterbox option | Add representative detection images to `calib_imgs/`, add optional `--letterbox` preprocessing in `calib.py`/`cli.py`, confirm `calibration_source: "real"` in `report.json` |
-| **P0** | Improve mixed-precision ranking & CLI exposure | Expose `--exclude-op-types`, `--min-mse`, and `--prefer-fp32-producer` in `cli.py`; add MSE-weighted / thresholded ranking option in `policy.py` so `mse=0.0` noise outliers don't displace high-MSE `Conv` layers |
-| **P1** | Run `yolo11n.onnx` PTQ & mixed-precision sweep | On real images, compare `MinMax` vs `Entropy`/`Percentile`, `--per-channel`, `--threads 4`, and `Conv`-only exclusions; verify `model_mixed.onnx` reduces `output0` drift vs `model_int8.onnx` |
-| **P1** | Tighten `quant_stripped` fan-out & add chunking | Deduplicate `pre_q` / `dq_out` pairs in `quant_stripped.fan_out_gt1_tensors`; add optional output-tensor chunking in `analyze_layer_sensitivity` for models larger than `yolo11n` |
+| **P0** | Close remaining `ΔmAP50-95` gap (`-0.050` / `-0.072`) | Test excluding `/model.10/m/m.0/attn/qkv/conv/Conv` on `YOLO11n`, evaluate `A16W8` / `QUInt16` activations, and run `--include-histogram-methods` (`Entropy`/`Percentile`) on a higher-RAM host |
+| **P0** | Scale held-out COCO `val2017` evaluation | Run `scripts/eval_coco_map.py` across `1,000+` (or all `4,936` non-calibration) `val2017` images for tight vendor baselines |
+| **P1** | Multi-hardware export variants | Produce `simplify=True` folded `yolov8n.onnx` and optional split-head (6-output) variants for Hailo DFC, TI TIDL, Qualcomm QNN, and NVIDIA TensorRT |
+| **P1** | Memory & diagnostics polish | Chunk intermediate fetches in `analyze_layer_sensitivity()` for models larger than `yolo11n.onnx` and deduplicate `pre_q` / `dq_out` in `quant_stripped.fan_out_gt1_tensors` |
 | **P2** | Implement Hailo DFC compile worker | Create `scripts/hailo_compile_worker.py` in isolated `hailo_venv` honoring [hailo_worker_contract.md](../contracts/hailo_worker_contract.md) (`1.0`); add mock/real worker integration test |
-| **P2** | Stabilize WSL2 benchmarks & run comparison | Test pinned `--threads` defaults across runs and optionally add a `qaas compare <run_a> <run_b>` command for diffing `report.json` artifacts |
+| **P2** | Run comparison helper | Add `qaas compare <run_a> <run_b>` to diff `report.json`, `sweep_results.json`, and `eval_map.json` artifacts |
 
 ---
 

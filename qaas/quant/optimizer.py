@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import json
 import shutil
 from pathlib import Path
@@ -20,8 +21,12 @@ from qaas.quant.sensitivity import (
 
 DEFAULT_PTQ_RECIPES: tuple[dict[str, Any], ...] = (
     {"name": "minmax_per_tensor", "method": CalibrationMethod.MinMax, "per_channel": False, "exclude_head_tail": False},
+    {"name": "minmax_per_tensor_head_fp32", "method": CalibrationMethod.MinMax, "per_channel": False, "exclude_head_tail": True},
     {"name": "minmax_per_channel", "method": CalibrationMethod.MinMax, "per_channel": True, "exclude_head_tail": False},
     {"name": "minmax_per_channel_head_fp32", "method": CalibrationMethod.MinMax, "per_channel": True, "exclude_head_tail": True},
+)
+
+HISTOGRAM_PTQ_RECIPES: tuple[dict[str, Any], ...] = (
     {"name": "entropy_per_channel", "method": CalibrationMethod.Entropy, "per_channel": True, "exclude_head_tail": False},
     {"name": "percentile_per_channel", "method": CalibrationMethod.Percentile, "per_channel": True, "exclude_head_tail": False},
 )
@@ -126,6 +131,7 @@ def optimize_qdq_model(
                     "cache_path": cache_path,
                     "model_path": model_path,
                 }
+            gc.collect()
 
         if best_ptq is None:
             raise RuntimeError("All PTQ sweep recipes failed; see sweep_entries for errors.")

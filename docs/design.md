@@ -84,7 +84,7 @@ flowchart LR
 
 ```mermaid
 flowchart TD
-    S1["Stage 1: Outer PTQ Recipe Sweep\n(5 recipes with per-recipe calibration.cache)"] --> W["Select lowest (composite_score, output_mse)"]
+    S1["Stage 1: Outer PTQ Recipe Sweep\n(4 MinMax recipes + opt-in Entropy/Percentile\nwith per-recipe calibration.cache)"] --> W["Select lowest (composite_score, output_mse)"]
     W --> S2["Stage 2: Cumulative Sensitivity\n(analyze_layer_sensitivity on winning PTQ)"]
     S2 --> Pool["Build compact candidate_pool\n(build_mixed_precision_policy, exclude_head_tail respected)"]
     Pool --> Loop{"max_exclude > 0 and\ncomposite > target_composite?"}
@@ -96,12 +96,17 @@ flowchart TD
     Check -- "No" --> Revert["Revert & stop (no_further_improvement)"] --> Out
 ```
 
-Default outer PTQ recipes (`DEFAULT_PTQ_RECIPES`):
+Default outer PTQ recipes (`DEFAULT_PTQ_RECIPES`, memory-safe on `<= 4 GiB` WSL2 VMs, with `gc.collect()` between recipes):
 1. `minmax_per_tensor` (`MinMax`, per-tensor)
-2. `minmax_per_channel` (`MinMax`, per-channel)
-3. `minmax_per_channel_head_fp32` (`MinMax`, per-channel, detected YOLO head-tail excluded)
-4. `entropy_per_channel` (`Entropy`, per-channel)
-5. `percentile_per_channel` (`Percentile`, per-channel)
+2. `minmax_per_tensor_head_fp32` (`MinMax`, per-tensor, detected YOLO head-tail excluded)
+3. `minmax_per_channel` (`MinMax`, per-channel)
+4. `minmax_per_channel_head_fp32` (`MinMax`, per-channel, detected YOLO head-tail excluded)
+
+Opt-in histogram recipes (`HISTOGRAM_PTQ_RECIPES`, enabled via `--include-histogram-methods`):
+5. `entropy_per_channel` (`Entropy`, per-channel)
+6. `percentile_per_channel` (`Percentile`, per-channel)
+
+> Note: ORT's `Entropy` calibrator OOM-killed (`exit 137`) a 3.8 GiB WSL2 VM during 64 × `640×640` calibration, which is why histogram methods are opt-in rather than enabled by default.
 
 Temporary per-recipe and trial `.onnx`/`.cache` files live in `out_dir/_opt_tmp` and are always removed in `finally`.
 
@@ -119,12 +124,12 @@ Temporary per-recipe and trial `.onnx`/`.cache` files live in `out_dir/_opt_tmp`
 
 | Path | Lines | Role | Contract / Tests |
 |---|---:|---|---|
-| [qaas/cli.py](../qaas/cli.py) | 323 | Typer CLI: `analyze`, `run`, `optimize` | [test_hardening.py](../tests/test_hardening.py) |
+| [qaas/cli.py](../qaas/cli.py) | 332 | Typer CLI: `analyze`, `run`, `optimize` | [test_hardening.py](../tests/test_hardening.py) |
 | [qaas/analyzer/graph_info.py](../qaas/analyzer/graph_info.py) | 80 | ONNX validation, shapes, op counts, `RISKY_OPS` | — |
 | [qaas/quant/calib.py](../qaas/quant/calib.py) | 150 | Calibration loader, `letterbox_rgb`, synthetic fallback | [test_hardening.py](../tests/test_hardening.py), [test_qdq_phases.py](../tests/test_qdq_phases.py) |
 | [qaas/quant/sensitivity.py](../qaas/quant/sensitivity.py) | 1027 | Topology, 3-tier matching, `nmse`/`sqnr_db`, head breakdown, marginal scorer | [sensitivity_contract.md](contracts/sensitivity_contract.md), [test_sensitivity_mapping.py](../tests/test_sensitivity_mapping.py), [test_qdq_phases.py](../tests/test_qdq_phases.py) |
 | [qaas/quant/policy.py](../qaas/quant/policy.py) | 157 | Fusion-safe exclusion policy, `detect_yolo_head_tail_nodes`, metric filtering | [test_sensitivity_mapping.py](../tests/test_sensitivity_mapping.py), [test_qdq_phases.py](../tests/test_qdq_phases.py) |
-| [qaas/quant/optimizer.py](../qaas/quant/optimizer.py) | 340 | PTQ recipe sweep + greedy marginal mixed-precision loop | [test_qdq_phases.py](../tests/test_qdq_phases.py) |
+| [qaas/quant/optimizer.py](../qaas/quant/optimizer.py) | 346 | Memory-safe PTQ sweep + greedy marginal loop | [test_qdq_phases.py](../tests/test_qdq_phases.py) |
 | [qaas/report/schema.py](../qaas/report/schema.py) | 185 | Schema `0.2` `report.json` & `report.md` writer | [test_hardening.py](../tests/test_hardening.py) |
 | [qaas/backends/base.py](../qaas/backends/base.py) | 40 | `TargetBackend` protocol & `BenchmarkResult` | [test_hardening.py](../tests/test_hardening.py) |
 | [qaas/backends/ort_runner.py](../qaas/backends/ort_runner.py) | 112 | Thread-pinned CPU ORT latency benchmarking | [test_hardening.py](../tests/test_hardening.py) |
@@ -134,10 +139,17 @@ Temporary per-recipe and trial `.onnx`/`.cache` files live in `out_dir/_opt_tmp`
 
 ---
 
-## 5. Known Limitations & Planned Work
+## 5. Known Limitations & Next Steps
 
-- **Chunked sensitivity execution:** `analyze_layer_sensitivity()` currently fetches all intermediate outputs in one `sess.run()` call; chunking would lower peak RSS for models larger than `yolo11n.onnx`.
-- **`quant_stripped` fan-out accounting:** Deduplicating `pre_q` and `dq_out` pairs in `quant_stripped.fan_out_gt1_tensors` would align branch counts with FP32 (does not affect `is_linear_chain` on branched models).
-- **Incomplete `runs/yolov8n_opt` sweep:** Complete the full `qaas optimize` run and evaluate `model_best.onnx` against `model_int8.onnx` and FP32 via `scripts/eval_coco_map.py`.
-- **Hailo compile worker:** Implement `scripts/hailo_compile_worker.py` inside the isolated `hailo_venv` conforming to [hailo_worker_contract.md](contracts/hailo_worker_contract.md) (`1.0`).
-- **Model comparison command:** Add a lightweight `qaas compare <run_a> <run_b>` helper to diff `report.json` / `sweep_results.json` artifacts.
+### Verified Results (`200` held-out COCO `val2017` images, excluding `64` calib IDs)
+- **`YOLOv8n` (`runs/yolov8n_opt/model_best.onnx`, `3.497 MB`):** `minmax_per_channel_head_fp32` + greedy step 1 `/model.8/Split` (`composite 0.5024 → 0.0438`) recovered **`mAP50=0.52361` / `mAP50-95=0.37634`** from collapsed INT8 (`0.00000 / 0.00000`; FP32: `0.58478 / 0.42652`).
+- **`YOLO11n` (`runs/yolo11n_opt/model_best.onnx`, `3.151 MB`):** `minmax_per_channel_head_fp32` (`composite 0.5049 → 0.0339`, `p50=57.499 ms` vs. `81.983 ms` FP32) recovered **`mAP50=0.53316` / `mAP50-95=0.37702`** from collapsed INT8 (`0.00000 / 0.00000`; FP32: `0.60693 / 0.44926`).
+- **Key ORT diagnostic:** On `YOLO11n`, per-channel weight quantization warned `Increased scale[152] for weight model.10.m.0.attn.qkv.conv.weight by ratio 733.79` to accommodate bias scaling—a prime candidate for closing the remaining `-0.072` `mAP50-95` gap.
+
+### Prioritized Next Steps
+- **P0 — Close remaining `ΔmAP50-95` gap (`-0.050` / `-0.072`):** Test excluding `/model.10/m/m.0/attn/qkv/conv/Conv` on `YOLO11n`, evaluate `QUInt16` activations (`A16W8`) or bias-aware exclusions, and run `--include-histogram-methods` (`Entropy`/`Percentile`) on a larger-RAM host.
+- **P0 — Larger held-out COCO `val2017` evaluation:** Re-run `scripts/eval_coco_map.py` across `1,000+` (or all `4,936` non-calibration) `val2017` images for statistically tighter vendor comparison baselines.
+- **P1 — Multi-hardware export variants:** Produce a `simplify=True` folded `yolov8n.onnx` and optional split-head (6-output) variants for Hailo DFC, TI TIDL, Qualcomm QNN, and NVIDIA TensorRT validation.
+- **P1 — Chunked sensitivity & fan-out accounting:** Chunk intermediate output fetches in `analyze_layer_sensitivity()` to lower peak RSS for models larger than `yolo11n.onnx`, and deduplicate `pre_q` / `dq_out` pairs in `quant_stripped.fan_out_gt1_tensors`.
+- **P2 — Hailo compile worker:** Implement `scripts/hailo_compile_worker.py` inside the isolated `hailo_venv` conforming to [hailo_worker_contract.md](contracts/hailo_worker_contract.md) (`1.0`).
+- **P2 — Model comparison command:** Add a lightweight `qaas compare <run_a> <run_b>` helper to diff `report.json`, `sweep_results.json`, and `eval_map.json` artifacts.

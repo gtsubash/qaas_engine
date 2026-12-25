@@ -16,7 +16,7 @@ from rich.table import Table
 from qaas.analyzer.graph_info import analyze_onnx
 from qaas.backends.ort_runner import OrtRunner
 from qaas.quant.calib import DictCalibrationDataReader, load_calib_batches_with_meta
-from qaas.quant.optimizer import optimize_qdq_model
+from qaas.quant.optimizer import DEFAULT_PTQ_RECIPES, HISTOGRAM_PTQ_RECIPES, optimize_qdq_model
 from qaas.quant.policy import build_mixed_precision_policy, detect_yolo_head_tail_nodes, save_policy
 from qaas.quant.sensitivity import analyze_layer_sensitivity, compute_output_drift
 from qaas.report.schema import write_diff_report
@@ -270,6 +270,9 @@ def optimize(
     target_composite: float = typer.Option(0.0, min=0.0, help="Early-stop composite drift target"),
     ranking_metric: str = typer.Option("nmse", help="Stage-1 metric: cosine, mse, nmse, sqnr"),
     exclude_op_types: str = typer.Option("", help="Comma-separated op-type allowlist for candidates"),
+    include_histogram_methods: bool = typer.Option(
+        False, help="Also sweep Entropy/Percentile (high RAM on 640x640; avoid on <=4GB WSL2 VMs)"
+    ),
     runs: int = typer.Option(50, min=1, help="Benchmark iterations for FP32 vs best model"),
     warmup: int = typer.Option(10, min=0, help="Warmup iterations for benchmarking"),
     threads: int = typer.Option(4, min=0, help="ORT intra-op thread count (0 = ORT default)"),
@@ -288,10 +291,16 @@ def optimize(
     )
     op_filter = {s.strip() for s in exclude_op_types.split(",") if s.strip()} or None
 
+    recipes = DEFAULT_PTQ_RECIPES + (HISTOGRAM_PTQ_RECIPES if include_histogram_methods else ())
+    if include_histogram_methods:
+        console.print(
+            "[yellow]Warning:[/yellow] Histogram methods (Entropy/Percentile) require substantial RAM for 640x640 models."
+        )
     result = optimize_qdq_model(
         model,
         batches,
         out_dir,
+        recipes=recipes,
         max_probe_batches=max_probe_batches,
         candidate_pool=candidate_pool,
         max_exclude=max_exclude,
