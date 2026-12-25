@@ -1,0 +1,16 @@
+# Python & virtual environments
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+.export_venv/
+build/
+dist/
+.pytest_cache/
+
+# Generated artifacts & caches
+runs/
+calib_imgs/
+*.onnx
+!models/chain_conv.onnx
+_sensitivity_tmp/

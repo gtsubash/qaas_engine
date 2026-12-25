@@ -1,0 +1,29 @@
+# Sensitivity Analyzer Contract
+
+- **Entry points:**
+  - `score_layer_sensitivity(fp32_model_path, quant_model_path, batches, work_dir) -> list[dict[str, Any]]` (backwards-compatible wrapper returning ranked rows only).
+  - `analyze_layer_sensitivity(fp32_model_path, quant_model_path, batches, work_dir) -> tuple[list[dict[str, Any]], dict[str, Any]]` returning `(ranked_rows, diagnostics)`.
+- **Return shape:** List of dicts sorted by `(cosine_drift, mse)` descending.
+- **Required row keys:** `tensor`, `cosine_drift`, `mse`
+- **Optional row provenance keys:**
+  - `quant_tensor`: matched quantized tensor name
+  - `match_source`: `exact` | `dq_trace` | `linear_positional`
+  - `producer_node`: canonical FP32 producer label (`node.name or f"{node.op_type}_{idx}"`, or `None` for graph input)
+  - `consumer_nodes`: list of canonical FP32 consumer node labels (excluding `Constant`)
+  - `quant_producer_node`: QDQ-transparent quantized producer label (or `None`)
+  - `quant_consumer_nodes`: list of QDQ-transparent quantized consumer node labels
+- **Diagnostics / sidecar (`sensitivity_diagnostics.json`) keys:**
+  - `topology`: `{fp32: {...}, quant_stripped: {...}}` containing `is_linear_chain`, `branch_reasons`, `fan_out_gt1_tensors`, `fan_in_gt1_nodes`, `multi_output_nodes`, and `branch_ops`.
+  - `summary`: counts (`matched_pairs`, `scored_tensors`, `unmapped_fp32_count`, `unmapped_quant_count`, `skipped_pair_count`, `positional_fallback_used`, `positional_fallback_blocked`).
+  - `unmapped_fp32_tensors`: list of `{tensor, producer_node, consumer_nodes, reason}`.
+  - `unmapped_quant_tensors`: list of `{tensor, producer_node, consumer_nodes, reason}`.
+  - `skipped_pairs`: list of `{tensor, quant_tensor, match_source, reason}`.
+  - `ignored_tensors`: grouped lists/counts for `weight_dq`, `graph_input_dq`, `q_output`, `pre_q_matched`, and `augmentation_skipped`.
+  - Reason codes include `no_match`, `fused_or_missing`, `branched_positional_blocked`, `duplicate_target`, `shape_mismatch`, `dtype_mismatch`, `non_finite`, and `non_numeric_or_unknown_type`.
+- **Invariants:**
+  - Always clean up `work_dir/_sensitivity_tmp` in a `finally` block.
+  - Include existing `graph.output` tensors in matching and scoring.
+  - Never silently fall back to positional pairing on non-linear graphs; only allow `linear_positional` when both FP32 and QDQ-stripped quantized graphs satisfy `is_linear_chain == True`. Log a warning and flag unmapped tensors with `branched_positional_blocked` otherwise.
+  - Filter batch feeds to each session's declared input names before calling `sess.run()`.
+  - Guard both tensor dtypes as numeric, shapes as equal, and drift/MSE metrics as finite (computed in `float64`).
+  - Keep CPU `onnxruntime` QDQ drift analysis free of backend/NPU/DFC assumptions.
