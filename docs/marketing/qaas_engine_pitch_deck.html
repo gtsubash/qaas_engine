@@ -1,0 +1,1656 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>EdgeAILabz · QaaS Engine — Embedded Deep Learning &amp; Python-to-C++ Porting Platform</title>
+<style>
+  :root {
+    --bg: #070b14;
+    --bg-elev: #0f172a;
+    --bg-card: #111c33;
+    --bg-card-hi: #162442;
+    --border: rgba(148, 163, 184, 0.16);
+    --border-hi: rgba(56, 189, 248, 0.42);
+    --text: #f1f5f9;
+    --text-muted: #94a3b8;
+    --text-dim: #64748b;
+    --cyan: #38bdf8;
+    --cyan-deep: #0284c7;
+    --emerald: #10b981;
+    --amber: #f59e0b;
+    --rose: #f43f5e;
+    --violet: #a78bfa;
+    --slide-w: 1280px;
+    --slide-h: 720px;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    width: 100%;
+    height: 100%;
+    background: #03060c;
+    color: var(--text);
+    font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, sans-serif;
+    overflow: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  /* Stage */
+  #stage {
+    position: relative;
+    width: 100vw;
+    height: 100vh;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+  }
+
+  .deck {
+    position: relative;
+    width: var(--slide-w);
+    height: var(--slide-h);
+    transform-origin: center center;
+  }
+
+  .slide {
+    position: absolute;
+    inset: 0;
+    width: var(--slide-w);
+    height: var(--slide-h);
+    background:
+      radial-gradient(900px 500px at 88% -10%, rgba(56, 189, 248, 0.12), transparent 60%),
+      radial-gradient(700px 450px at 5% 105%, rgba(16, 185, 129, 0.09), transparent 60%),
+      linear-gradient(160deg, #090f1e 0%, #070b14 55%, #0a1224 100%);
+    border: 1px solid rgba(148, 163, 184, 0.12);
+    border-radius: 14px;
+    padding: 46px 56px 52px;
+    display: flex;
+    flex-direction: column;
+    opacity: 0;
+    pointer-events: none;
+    transform: translateX(28px);
+    transition: opacity 0.32s ease, transform 0.32s ease;
+    overflow: hidden;
+    box-shadow: 0 30px 90px rgba(0, 0, 0, 0.65);
+  }
+
+  .slide.active {
+    opacity: 1;
+    pointer-events: auto;
+    transform: translateX(0);
+    z-index: 2;
+  }
+
+  .slide.prev {
+    transform: translateX(-28px);
+  }
+
+  /* Subtle grid texture */
+  .slide::before {
+    content: "";
+    position: absolute;
+    inset: 0;
+    background-image:
+      linear-gradient(rgba(148, 163, 184, 0.03) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(148, 163, 184, 0.03) 1px, transparent 1px);
+    background-size: 40px 40px;
+    pointer-events: none;
+  }
+
+  .slide > * { position: relative; z-index: 1; }
+
+  /* Header / Footer */
+  .slide-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 18px;
+  }
+
+  .kicker {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--cyan);
+  }
+
+  .kicker::before {
+    content: "";
+    width: 22px;
+    height: 2px;
+    background: linear-gradient(90deg, var(--cyan), var(--emerald));
+    border-radius: 2px;
+  }
+
+  .brand-mini {
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-dim);
+    letter-spacing: 0.06em;
+  }
+
+  .brand-mini strong { color: var(--text-muted); }
+
+  h1 {
+    font-size: 54px;
+    font-weight: 800;
+    line-height: 1.08;
+    letter-spacing: -0.025em;
+    color: #ffffff;
+  }
+
+  h2 {
+    font-size: 34px;
+    font-weight: 800;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
+    color: #ffffff;
+    margin-bottom: 8px;
+  }
+
+  .subtitle {
+    font-size: 16.5px;
+    line-height: 1.48;
+    color: var(--text-muted);
+    max-width: 960px;
+  }
+
+  .grad-text {
+    background: linear-gradient(90deg, #38bdf8 0%, #34d399 55%, #a78bfa 100%);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    background-clip: text;
+  }
+
+  .slide-body {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    justify-content: center;
+    margin-top: 16px;
+    min-height: 0;
+  }
+
+  .slide-footer {
+    position: absolute;
+    left: 56px;
+    right: 56px;
+    bottom: 18px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 11.5px;
+    color: var(--text-dim);
+    border-top: 1px solid rgba(148, 163, 184, 0.1);
+    padding-top: 10px;
+  }
+
+  /* Layouts */
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 22px; }
+  .grid-2-wide { display: grid; grid-template-columns: 1.25fr 0.95fr; gap: 22px; }
+  .grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 18px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; }
+
+  /* Cards */
+  .card {
+    background: linear-gradient(180deg, rgba(22, 36, 66, 0.72), rgba(15, 23, 42, 0.85));
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 20px 22px;
+  }
+
+  .card.hi {
+    border-color: var(--border-hi);
+    background: linear-gradient(180deg, rgba(14, 116, 144, 0.22), rgba(15, 23, 42, 0.92));
+  }
+
+  .card.emerald {
+    border-color: rgba(16, 185, 129, 0.42);
+    background: linear-gradient(180deg, rgba(16, 185, 129, 0.14), rgba(15, 23, 42, 0.92));
+  }
+
+  .card.violet {
+    border-color: rgba(167, 139, 250, 0.42);
+    background: linear-gradient(180deg, rgba(139, 92, 246, 0.14), rgba(15, 23, 42, 0.92));
+  }
+
+  .card.rose {
+    border-color: rgba(244, 63, 94, 0.35);
+    background: linear-gradient(180deg, rgba(244, 63, 94, 0.1), rgba(15, 23, 42, 0.9));
+  }
+
+  .card h3 {
+    font-size: 16.5px;
+    font-weight: 700;
+    color: #fff;
+    margin-bottom: 8px;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .card p, .card li {
+    font-size: 13.8px;
+    line-height: 1.5;
+    color: var(--text-muted);
+  }
+
+  .card ul {
+    list-style: none;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    margin-top: 6px;
+  }
+
+  .card ul li {
+    position: relative;
+    padding-left: 16px;
+  }
+
+  .card ul li::before {
+    content: "▸";
+    position: absolute;
+    left: 0;
+    color: var(--cyan);
+    font-weight: 700;
+  }
+
+  .card.emerald ul li::before { color: var(--emerald); }
+  .card.violet ul li::before { color: var(--violet); }
+  .card.rose ul li::before { color: var(--rose); }
+
+  /* Pills & Badges */
+  .pill-row { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 22px; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 7px 14px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 600;
+    background: rgba(56, 189, 248, 0.12);
+    border: 1px solid rgba(56, 189, 248, 0.32);
+    color: #e0f2fe;
+  }
+  .pill.em { background: rgba(16, 185, 129, 0.12); border-color: rgba(16, 185, 129, 0.36); color: #d1fae5; }
+  .pill.vi { background: rgba(167, 139, 250, 0.14); border-color: rgba(167, 139, 250, 0.36); color: #ede9fe; }
+  .pill.am { background: rgba(245, 158, 11, 0.12); border-color: rgba(245, 158, 11, 0.36); color: #fef3c7; }
+
+  .tag {
+    display: inline-block;
+    padding: 2px 8px;
+    border-radius: 5px;
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.05em;
+    text-transform: uppercase;
+  }
+  .tag.cyan { background: rgba(56, 189, 248, 0.18); color: var(--cyan); }
+  .tag.em { background: rgba(16, 185, 129, 0.18); color: var(--emerald); }
+  .tag.vi { background: rgba(167, 139, 250, 0.2); color: var(--violet); }
+  .tag.am { background: rgba(245, 158, 11, 0.18); color: var(--amber); }
+  .tag.rose { background: rgba(244, 63, 94, 0.18); color: var(--rose); }
+
+  /* KPI Metrics */
+  .kpi-num {
+    font-size: 36px;
+    font-weight: 800;
+    letter-spacing: -0.03em;
+    line-height: 1.05;
+    margin-bottom: 4px;
+  }
+  .kpi-label {
+    font-size: 12.5px;
+    color: var(--text-muted);
+    line-height: 1.35;
+  }
+
+  /* Tables */
+  table.clean {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 13px;
+  }
+  table.clean th {
+    text-align: left;
+    padding: 10px 12px;
+    font-size: 11.5px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--cyan);
+    border-bottom: 1px solid rgba(56, 189, 248, 0.28);
+    background: rgba(15, 23, 42, 0.8);
+  }
+  table.clean td {
+    padding: 9.5px 12px;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.11);
+    color: var(--text-muted);
+    vertical-align: top;
+  }
+  table.clean tr.highlight td {
+    background: rgba(16, 185, 129, 0.1);
+    color: #ecfdf5;
+    font-weight: 600;
+  }
+  table.clean tr.highlight-cyan td {
+    background: rgba(56, 189, 248, 0.1);
+    color: #f0f9ff;
+    font-weight: 600;
+  }
+  table.clean td strong { color: #fff; }
+  .num { text-align: right; font-variant-numeric: tabular-nums; }
+  .ok { color: var(--emerald); font-weight: 700; }
+  .bad { color: var(--rose); font-weight: 700; }
+  .warn { color: var(--amber); font-weight: 700; }
+
+  /* Code inline */
+  code {
+    font-family: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.9em;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: rgba(15, 23, 42, 0.9);
+    border: 1px solid rgba(148, 163, 184, 0.2);
+    color: #bae6fd;
+  }
+
+  /* Cover specific */
+  .cover-layout {
+    display: grid;
+    grid-template-columns: 1.3fr 0.78fr;
+    gap: 34px;
+    align-items: center;
+    height: 100%;
+  }
+  .cover-stats {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 14px;
+  }
+  .cover-stat {
+    background: rgba(15, 23, 42, 0.82);
+    border: 1px solid rgba(56, 189, 248, 0.25);
+    border-radius: 12px;
+    padding: 18px;
+  }
+
+  /* Step flow */
+  .step-num {
+    width: 28px;
+    height: 28px;
+    border-radius: 8px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 13px;
+    font-weight: 800;
+    background: linear-gradient(135deg, var(--cyan), var(--emerald));
+    color: #04101d;
+    flex-shrink: 0;
+  }
+
+  /* HUD Controls */
+  #hud {
+    position: fixed;
+    bottom: 14px;
+    left: 50%;
+    transform: translateX(-50%);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.86);
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    backdrop-filter: blur(10px);
+    z-index: 50;
+    font-size: 12px;
+    color: var(--text-muted);
+    user-select: none;
+  }
+  #hud button {
+    background: rgba(30, 41, 59, 0.9);
+    color: #e2e8f0;
+    border: 1px solid rgba(148, 163, 184, 0.22);
+    border-radius: 999px;
+    padding: 4px 11px;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s, border-color 0.15s;
+  }
+  #hud button:hover {
+    background: rgba(56, 189, 248, 0.2);
+    border-color: var(--cyan);
+    color: #fff;
+  }
+  #progress-bar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    height: 3px;
+    background: linear-gradient(90deg, var(--cyan), var(--emerald), var(--violet));
+    transition: width 0.25s ease;
+    z-index: 60;
+  }
+
+  /* Speaker Notes Drawer */
+  #notes-drawer {
+    position: fixed;
+    right: 20px;
+    bottom: 62px;
+    width: 440px;
+    max-height: 230px;
+    overflow-y: auto;
+    background: rgba(10, 17, 32, 0.96);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    border-radius: 12px;
+    padding: 14px 16px;
+    font-size: 13px;
+    line-height: 1.5;
+    color: #cbd5e1;
+    z-index: 55;
+    display: none;
+    box-shadow: 0 20px 50px rgba(0,0,0,0.6);
+  }
+  #notes-drawer.open { display: block; }
+  #notes-drawer .notes-title {
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: var(--cyan);
+    margin-bottom: 6px;
+  }
+
+  /* Overview Grid */
+  body.overview #stage { overflow-y: auto; align-items: flex-start; padding: 36px; }
+  body.overview .deck {
+    transform: none !important;
+    width: 100%;
+    max-width: 1360px;
+    height: auto;
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(300px, 1fr));
+    gap: 20px;
+  }
+  body.overview .slide {
+    position: relative;
+    opacity: 1;
+    pointer-events: auto;
+    transform: none;
+    width: 100%;
+    height: auto;
+    aspect-ratio: 16 / 9;
+    padding: 14px;
+    cursor: pointer;
+    font-size: 10px;
+  }
+  body.overview .slide * { pointer-events: none; }
+  body.overview .slide h1 { font-size: 18px; }
+  body.overview .slide h2 { font-size: 14px; }
+  body.overview .slide .subtitle,
+  body.overview .slide .slide-body,
+  body.overview .slide .slide-footer { display: none; }
+  body.overview .slide::after {
+    content: attr(data-title);
+    display: block;
+    margin-top: 8px;
+    font-size: 13px;
+    color: var(--text-muted);
+  }
+
+  /* Print / Export to PDF */
+  @media print {
+    @page { size: 1280px 720px landscape; margin: 0; }
+    html, body { background: #070b14; overflow: visible; height: auto; }
+    #hud, #progress-bar, #notes-drawer { display: none !important; }
+    #stage { display: block; width: auto; height: auto; overflow: visible; }
+    .deck { transform: none !important; width: 1280px; height: auto; }
+    .slide {
+      position: relative !important;
+      opacity: 1 !important;
+      transform: none !important;
+      pointer-events: auto !important;
+      page-break-after: always;
+      break-after: page;
+      border-radius: 0;
+      box-shadow: none;
+    }
+  }
+</style>
+</head>
+<body>
+<div id="progress-bar"></div>
+<div id="stage">
+  <div class="deck" id="deck">
+
+    <!-- ==================== SLIDE 1: COVER ==================== -->
+    <section class="slide active" data-title="01. QaaS Engine — Product Vision" data-notes="Open with the core promise: teams build great AI prototypes in Python, then lose 3-6 months fighting quantization accuracy collapse, fragmented NPU SDKs, and rewriting Python pipelines into C++. QaaS Engine solves deep-learning quantization today and extends to full Python-to-C++ embedded application porting.">
+      <div class="slide-top">
+        <div class="kicker">Embedded AI &amp; Edge Systems Platform</div>
+        <div class="brand-mini"><strong>EdgeAILabz</strong> &nbsp;·&nbsp; QaaS ENGINE</div>
+      </div>
+
+      <div class="slide-body">
+        <div class="cover-layout">
+          <div>
+            <div style="margin-bottom: 14px;">
+              <span class="tag cyan">Deep Learning Quantization</span>
+              <span class="tag vi" style="margin-left: 6px;">Python → C++ Embedded Porting</span>
+            </div>
+            <h1>Ship Python AI to<br/><span class="grad-text">Embedded Silicon</span><br/>in Weeks, Not Quarters.</h1>
+            <p class="subtitle" style="margin-top: 18px; font-size: 17.5px;">
+              <strong>QaaS Engine</strong> is a hardware-agnostic quantization, sensitivity diagnostics, and automated <strong>Python-to-C++</strong> embedded porting platform—bridging cloud AI prototypes to production NPUs and deterministic real-time edge binaries.
+            </p>
+            <div class="pill-row">
+              <span class="pill em">99.97% FP32 mAP Retained (YOLOv8n)</span>
+              <span class="pill">Up to 3.15× Smaller Footprint</span>
+              <span class="pill vi">Zero NPU Vendor Lock-In</span>
+              <span class="pill am">Full Python → C++17 Roadmap</span>
+            </div>
+          </div>
+
+          <div class="cover-stats">
+            <div class="cover-stat">
+              <div class="kpi-num" style="color: var(--emerald);">99.97%</div>
+              <div class="kpi-label">FP32 COCO mAP50 retained on <strong>YOLOv8n</strong> (A16W8 mixed-precision)</div>
+            </div>
+            <div class="cover-stat">
+              <div class="kpi-num" style="color: var(--cyan);">99.51%</div>
+              <div class="kpi-label">FP32 COCO mAP50 retained on <strong>YOLO11n</strong> at <strong>3.15×</strong> smaller size</div>
+            </div>
+            <div class="cover-stat">
+              <div class="kpi-num" style="color: var(--amber);">+0.89 pt</div>
+              <div class="kpi-label">Pure <strong>A8W8</strong> mAP50-95 gain via safe-tail <code>p99.99</code> with 0 extra FP32 layers</div>
+            </div>
+            <div class="cover-stat">
+              <div class="kpi-num" style="color: var(--violet);">100% C++</div>
+              <div class="kpi-label">Target production runtime: zero-GIL, deterministic latency &amp; golden parity</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="slide-footer">
+        <span>EdgeAILabz · QaaS Engine · edgeailabz@gmail.com</span>
+        <span>Press ← / → to navigate · N for speaker notes · G for overview · Ctrl+P for PDF</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 2: MARKET PROBLEM ==================== -->
+    <section class="slide" data-title="02. The Embedded AI Porting Gap" data-notes="Highlight the three real blockers every embedded AI team faces: (1) Silent quantization collapse—we empirically saw YOLO drop to 0.000 mAP50 with naive INT8 PTQ; (2) Multi-silicon fragmentation across Hailo, Qualcomm, TI, NVIDIA; (3) The Python Wall—the model is only 20% of the app, while preproc, NMS, tracking, and business logic remain stuck in Python.">
+      <div class="slide-top">
+        <div class="kicker">The Market Problem</div>
+        <div class="brand-mini"><strong>EdgeAILabz</strong> · QaaS ENGINE</div>
+      </div>
+      <h2>Why Embedded AI Projects Stall Between Prototype &amp; Production</h2>
+      <p class="subtitle">Training an accurate PyTorch model in Python takes days. Shipping a reliable, real-time embedded product across edge silicon routinely burns 3–6 months of senior engineering time.</p>
+
+      <div class="slide-body">
+        <div class="grid-3">
+          <div class="card rose">
+            <div style="margin-bottom: 10px;"><span class="tag rose">Pain Point 01</span></div>
+            <h3>Silent Quantization Collapse</h3>
+            <p>Off-the-shelf INT8 PTQ breaks modern detectors and attention models without clear diagnostics.</p>
+            <ul>
+              <li>Naive INT8 PTQ on YOLO collapses to <strong>0.000 mAP50</strong> when decode tails are quantized.</li>
+              <li>Dead-channel weights (e.g., YOLO11n attention ratio <strong>5.97×10¹⁰</strong>) explode quantization noise.</li>
+              <li>Standard percentile clipping silently clamps sparse object logits to zero.</li>
+            </ul>
+          </div>
+
+          <div class="card" style="border-color: rgba(245,158,11,0.38);">
+            <div style="margin-bottom: 10px;"><span class="tag am">Pain Point 02</span></div>
+            <h3>Fragmented NPU Toolchains</h3>
+            <p>Every silicon vendor enforces its own compiler, opset limits, and precision support.</p>
+            <ul>
+              <li><strong>Hailo DFC, Qualcomm QNN, TI TIDL, NVIDIA TensorRT, Rockchip RKNN</strong> each demand custom scripts.</li>
+              <li>Some NPUs support <code>A16W8</code>; cost-sensitive NPUs only run pure <code>A8W8</code>.</li>
+              <li>Switching hardware due to BOM or supply chain forces a full re-port.</li>
+            </ul>
+          </div>
+
+          <div class="card violet">
+            <div style="margin-bottom: 10px;"><span class="tag vi">Pain Point 03</span></div>
+            <h3>The "Python Wall" on Edge</h3>
+            <p>Porting the neural network alone does not make an embedded product shippable.</p>
+            <ul>
+              <li>Pre-processing, letterbox, NMS, trackers, and state machines stay trapped in Python.</li>
+              <li>Python brings <strong>500 MB–2 GB RAM</strong>, GIL jitter, slow startup, and fragile dependencies.</li>
+              <li>Manual C++ rewrites introduce subtle numerical bugs that silently degrade field accuracy.</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="card hi" style="margin-top: 18px; padding: 14px 20px; display: flex; align-items: center; justify-content: space-between;">
+          <div style="font-size: 14.5px; color: #e2e8f0;">
+            <strong style="color: var(--cyan);">Bottom Line:</strong> Teams don't just need a quantizer—they need an <strong>end-to-end, accuracy-verified path</strong> from Python AI prototype to native C++ edge deployment.
+          </div>
+          <span class="tag cyan">3–6 Mo → 2–4 Wks</span>
+        </div>
+      </div>
+
+      <div class="slide-footer">
+        <span>02 · Problem Statement</span>
+        <span>QaaS Engine Market Presentation</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 3: PRODUCT SOLUTION ==================== -->
+    <section class="slide" data-title="03. Solution: Two-Pillar Embedded Porting Platform" data-notes="Position QaaS Engine clearly in two pillars: Pillar 1 is proven and verified today in production code (ONNX audit, QDQ sensitivity, A16W8 and pure-A8W8 optimization, COCO evaluation, isolated NPU bridges). Pillar 2 is the strategic expansion: automated porting of the full surrounding Python application to production C++17/20 with golden numerical parity.">
+      <div class="slide-top">
+        <div class="kicker">The Solution</div>
+        <div class="brand-mini"><strong>EdgeAILabz</strong> · QaaS ENGINE</div>
+      </div>
+      <h2>One Unified Platform: Model Optimization + Full Python-to-C++ Porting</h2>
+      <p class="subtitle">Built on a strict contract-first, hardware-agnostic core that guarantees numerical accuracy from neural graph to native embedded binary.</p>
+
+      <div class="slide-body">
+        <div class="grid-2" style="gap: 24px;">
+          <div class="card emerald" style="padding: 24px 26px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+              <span class="tag em">Pillar 1 · Production Today</span>
+              <span style="font-size:12px; color: var(--emerald); font-weight:700;">VERIFIED ON COCO VAL2017</span>
+            </div>
+            <h3 style="font-size: 21px; margin-bottom: 10px;">Hardware-Agnostic Deep Learning Quantization</h3>
+            <p style="margin-bottom: 12px;">Automated ONNX inspection, layer sensitivity diagnosis, and two-stage mixed-precision optimization before touching any vendor SDK.</p>
+            <ul>
+              <li><strong>Graph &amp; Risk Audit:</strong> Flags unsupported/risky ops (<code>Einsum</code>, <code>GridSample</code>, <code>NMS</code>, <code>Resize</code>) and dynamic shapes upfront.</li>
+              <li><strong>Surgical Sensitivity &amp; Outlier Engine:</strong> Single-pass <code>float64</code> NMSE/SQNR with Box vs. Class head breakdown and automatic weight/bias outlier detection.</li>
+              <li><strong>Dual-Target Recipes:</strong> Near-lossless <code>A16W8</code> (<strong>99.5%–99.97% mAP</strong>) AND breakthrough pure-<code>A8W8</code> safe-tail clipping for INT8-only NPUs.</li>
+              <li><strong>Isolated Compiler Bridges:</strong> Versioned subprocess IPC (Hailo DFC v1.0 ready) keeps core engine 100% vendor-clean.</li>
+            </ul>
+          </div>
+
+          <div class="card violet" style="padding: 24px 26px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
+              <span class="tag vi">Pillar 2 · Platform Extension</span>
+              <span style="font-size:12px; color: var(--violet); font-weight:700;">FULL-APP PORTING</span>
+            </div>
+            <h3 style="font-size: 21px; margin-bottom: 10px;">Full Python-to-C++ Embedded Application Porting</h3>
+            <p style="margin-bottom: 12px;">Extends QaaS Engine beyond the ONNX weights to translate, optimize, and verify the <strong>entire Python edge application</strong> into native C++17/20.</p>
+            <ul>
+              <li><strong>Complete Pipeline Translation:</strong> Converts Python/NumPy/OpenCV pre-processing, DFL/NMS decoding, multi-object trackers, and decision logic into zero-GIL C++.</li>
+              <li><strong>Zero-Copy Edge Execution:</strong> Direct bindings to V4L2/GStreamer DMA buffers, NEON/AVX SIMD kernels, and native NPU C++ runtimes (ORT C++, TensorRT, HailoRT, QNN).</li>
+              <li><strong>Golden Parity Verification:</strong> Reuses QaaS Engine's tensor-drift harness to prove <code>Python App == C++ Binary</code> within strict tolerance before board deployment.</li>
+              <li><strong>Ship-Ready Packaging:</strong> Cross-compiled CMake/ROS2/Linux static artifacts with automated p50/p99 latency &amp; RAM regression gates.</li>
+            </ul>
+          </div>
+        </div>
+      </div>
+
+      <div class="slide-footer">
+        <span>03 · Platform Overview</span>
+        <span>From Model Quantization to Complete Embedded C++ Systems</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 4: ARCHITECTURE ==================== -->
+    <section class="slide" data-title="04. How QaaS Engine Works (Architecture)" data-notes="Walk through the 5-stage pipeline already implemented in qaas_engine: Analyze -> Deterministic Calibration -> Sensitivity & Outlier Profiling -> Two-Stage Optimizer -> Isolated NPU Compilers & Verification. Emphasize constant-memory streaming calibration (runs even on 4GB RAM edge/dev hosts) and split hygiene.">
+      <div class="slide-top">
+        <div class="kicker">Core Architecture</div>
+        <div class="brand-mini"><strong>EdgeAILabz</strong> · QaaS ENGINE</div>
+      </div>
+      <h2>Automated, Auditable 5-Stage Quantization Pipeline</h2>
+      <p class="subtitle">Every step emits machine-readable JSON &amp; Markdown audit artifacts with strict train/calibration/evaluation split hygiene.</p>
+
+      <div class="slide-body">
+        <!-- Inline SVG Pipeline Diagram -->
+        <svg viewBox="0 0 1168 290" width="100%" height="290" xmlns="http://www.w3.org/2000/svg" style="margin-bottom: 16px;">
+          <defs>
+            <linearGradient id="gCyan" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#0ea5e9" stop-opacity="0.28"/>
+              <stop offset="100%" stop-color="#0f172a" stop-opacity="0.95"/>
+            </linearGradient>
+            <linearGradient id="gEm" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#10b981" stop-opacity="0.28"/>
+              <stop offset="100%" stop-color="#0f172a" stop-opacity="0.95"/>
+            </linearGradient>
+            <linearGradient id="gVi" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0%" stop-color="#a78bfa" stop-opacity="0.28"/>
+              <stop offset="100%" stop-color="#0f172a" stop-opacity="0.95"/>
+            </linearGradient>
+            <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#38bdf8"/>
+            </marker>
+          </defs>
+
+          <!-- Stage 1 -->
+          <rect x="6" y="34" width="205" height="218" rx="12" fill="url(#gCyan)" stroke="#38bdf8" stroke-opacity="0.45"/>
+          <text x="22" y="62" fill="#38bdf8" font-size="11" font-weight="700" letter-spacing="1.5">STAGE 01</text>
+          <text x="22" y="86" fill="#ffffff" font-size="16" font-weight="800">ONNX Graph Audit</text>
+          <text x="22" y="112" fill="#cbd5e1" font-size="12">• Opset &amp; shape inference</text>
+          <text x="22" y="132" fill="#cbd5e1" font-size="12">• Dynamic axis detection</text>
+          <text x="22" y="152" fill="#cbd5e1" font-size="12">• Risky op flags (NMS,</text>
+          <text x="32" y="168" fill="#cbd5e1" font-size="12">Einsum, GridSample)</text>
+          <text x="22" y="192" fill="#cbd5e1" font-size="12">• Weight/bias outlier scan</text>
+          <rect x="22" y="212" width="172" height="24" rx="6" fill="#091122" stroke="#38bdf8" stroke-opacity="0.3"/>
+          <text x="108" y="228" fill="#7dd3fc" font-size="11" font-family="monospace" text-anchor="middle">qaas analyze</text>
+
+          <line x1="211" y1="143" x2="241" y2="143" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+
+          <!-- Stage 2 -->
+          <rect x="245" y="34" width="205" height="218" rx="12" fill="url(#gCyan)" stroke="#38bdf8" stroke-opacity="0.45"/>
+          <text x="261" y="62" fill="#38bdf8" font-size="11" font-weight="700" letter-spacing="1.5">STAGE 02</text>
+          <text x="261" y="86" fill="#ffffff" font-size="16" font-weight="800">Stratified Calib</text>
+          <text x="261" y="112" fill="#cbd5e1" font-size="12">• Brightness × density ×</text>
+          <text x="271" y="128" fill="#cbd5e1" font-size="12">category bucketing</text>
+          <text x="261" y="150" fill="#cbd5e1" font-size="12">• 64-bit dHash dedup</text>
+          <text x="261" y="170" fill="#cbd5e1" font-size="12">• Constant-RAM streaming</text>
+          <text x="271" y="186" fill="#cbd5e1" font-size="12">histogram clipping</text>
+          <rect x="261" y="212" width="172" height="24" rx="6" fill="#091122" stroke="#38bdf8" stroke-opacity="0.3"/>
+          <text x="347" y="228" fill="#7dd3fc" font-size="11" font-family="monospace" text-anchor="middle">SHA-256 manifest</text>
+
+          <line x1="450" y1="143" x2="480" y2="143" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+
+          <!-- Stage 3 -->
+          <rect x="484" y="34" width="205" height="218" rx="12" fill="url(#gEm)" stroke="#10b981" stroke-opacity="0.5"/>
+          <text x="500" y="62" fill="#34d399" font-size="11" font-weight="700" letter-spacing="1.5">STAGE 03</text>
+          <text x="500" y="86" fill="#ffffff" font-size="16" font-weight="800">QDQ Sensitivity</text>
+          <text x="500" y="112" fill="#cbd5e1" font-size="12">• 3-tier topology-safe</text>
+          <text x="510" y="128" fill="#cbd5e1" font-size="12">Q/DQ tensor tracing</text>
+          <text x="500" y="150" fill="#cbd5e1" font-size="12">• float64 NMSE &amp; SQNR</text>
+          <text x="500" y="170" fill="#cbd5e1" font-size="12">• Box vs. Class head split</text>
+          <text x="500" y="190" fill="#cbd5e1" font-size="12">• Fusion-safe mapping</text>
+          <rect x="500" y="212" width="172" height="24" rx="6" fill="#091122" stroke="#10b981" stroke-opacity="0.35"/>
+          <text x="586" y="228" fill="#6ee7b7" font-size="11" font-family="monospace" text-anchor="middle">sensitivity.py</text>
+
+          <line x1="689" y1="143" x2="719" y2="143" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+
+          <!-- Stage 4 -->
+          <rect x="723" y="34" width="205" height="218" rx="12" fill="url(#gEm)" stroke="#10b981" stroke-opacity="0.5"/>
+          <text x="739" y="62" fill="#34d399" font-size="11" font-weight="700" letter-spacing="1.5">STAGE 04</text>
+          <text x="739" y="86" fill="#ffffff" font-size="16" font-weight="800">2-Stage Optimizer</text>
+          <text x="739" y="112" fill="#cbd5e1" font-size="12">• Outer Pareto sweep:</text>
+          <text x="749" y="128" fill="#cbd5e1" font-size="12">A8W8 / p99.99 / A16W8</text>
+          <text x="739" y="150" fill="#cbd5e1" font-size="12">• Semantic block groups</text>
+          <text x="749" y="166" fill="#cbd5e1" font-size="12">(cv3, attn, SiLU triplets)</text>
+          <text x="739" y="188" fill="#cbd5e1" font-size="12">• Revert-on-regression</text>
+          <rect x="739" y="212" width="172" height="24" rx="6" fill="#091122" stroke="#10b981" stroke-opacity="0.35"/>
+          <text x="825" y="228" fill="#6ee7b7" font-size="11" font-family="monospace" text-anchor="middle">qaas optimize</text>
+
+          <line x1="928" y1="143" x2="958" y2="143" stroke="#38bdf8" stroke-width="2" marker-end="url(#arrow)"/>
+
+          <!-- Stage 5 -->
+          <rect x="962" y="34" width="200" height="218" rx="12" fill="url(#gVi)" stroke="#a78bfa" stroke-opacity="0.55"/>
+          <text x="978" y="62" fill="#c4b5fd" font-size="11" font-weight="700" letter-spacing="1.5">STAGE 05</text>
+          <text x="978" y="86" fill="#ffffff" font-size="16" font-weight="800">Verify &amp; Export</text>
+          <text x="978" y="112" fill="#cbd5e1" font-size="12">• Held-out COCO mAP</text>
+          <text x="978" y="132" fill="#cbd5e1" font-size="12">• Thread-pinned latency</text>
+          <text x="978" y="152" fill="#cbd5e1" font-size="12">• Isolated NPU IPC</text>
+          <text x="988" y="168" fill="#cbd5e1" font-size="12">(Hailo / TRT / QNN)</text>
+          <text x="978" y="190" fill="#cbd5e1" font-size="12">• C++ App Parity Bridge</text>
+          <rect x="978" y="212" width="168" height="24" rx="6" fill="#091122" stroke="#a78bfa" stroke-opacity="0.4"/>
+          <text x="1062" y="228" fill="#ddd6fe" font-size="11" font-family="monospace" text-anchor="middle">HEF / Engine / C++</text>
+        </svg>
+
+        <div class="grid-3">
+          <div class="card" style="padding: 14px 18px;">
+            <h3 style="font-size: 14.5px; color: var(--cyan);">Zero-Leak Split Governance</h3>
+            <p style="font-size: 13px;">Calibration IDs are hashed (SHA-256) and automatically excluded from held-out evaluation—giving customers audit-ready accuracy proof.</p>
+          </div>
+          <div class="card" style="padding: 14px 18px;">
+            <h3 style="font-size: 14.5px; color: var(--emerald);">Low-RAM Edge-Friendly Execution</h3>
+            <p style="font-size: 13px;">Constant-memory two-pass histogram calibration runs cleanly on 4 GB WSL2/CI runners where standard ORT Entropy calibrators OOM.</p>
+          </div>
+          <div class="card" style="padding: 14px 18px;">
+            <h3 style="font-size: 14.5px; color: var(--violet);">42 Automated Contract Tests</h3>
+            <p style="font-size: 13px;">Enforces topology parity, fusion-safe producer resolution, multi-hop QDQ tracing, and subprocess IPC contracts on every release.</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="slide-footer">
+        <span>04 · Technical Architecture</span>
+        <span>Hardware-Agnostic Core · Isolated Vendor Subprocess Bridges</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 5: VERIFIED BENCHMARKS ==================== -->
+    <section class="slide" data-title="05. Verified COCO val2017 Accuracy Results" data-notes="All numbers on this slide are real, measured on 500 held-out COCO val2017 images (seed=42, strictly excluding all 64 calibration images). Point out the progression: Naive INT8 collapses to 0.000 mAP50; standard A8W8 MinMax loses 4.4 to 7.8 pts; QaaS A8W8 p99.99 Safe recovers +0.44 to +0.87 pts mAP50 (+0.72 to +0.89 pts mAP50-95) at identical INT8 size; and QaaS A16W8 recovers 99.51% to 99.97% of FP32 mAP at 2.5x-3.15x compression.">
+      <div class="slide-top">
+        <div class="kicker">Empirical Proof</div>
+        <div class="brand-mini"><strong>EdgeAILabz</strong> · QaaS ENGINE</div>
+      </div>
+      <h2>Proven Accuracy: Held-Out COCO <code>val2017</code> Benchmarks</h2>
+      <p class="subtitle">Evaluated on 500 strictly held-out COCO <code>val2017</code> images (<code>seed=42</code>, excluding all 64 calibration IDs) on CPU ONNX Runtime.</p>
+
+      <div class="slide-body">
+        <div class="grid-2-wide" style="align-items: stretch;">
+          <!-- SVG Bar Chart -->
+          <div class="card" style="padding: 18px 20px; display:flex; flex-direction:column; justify-content:space-between;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+              <strong style="font-size:14px; color:#fff;">mAP50 Comparison (Higher is Better)</strong>
+              <span class="tag em">500 Held-Out Images</span>
+            </div>
+            <svg viewBox="0 0 620 355" width="100%" height="340" xmlns="http://www.w3.org/2000/svg">
+              <!-- Gridlines -->
+              <g stroke="#334155" stroke-dasharray="3,3" stroke-width="1">
+                <line x1="175" y1="20" x2="175" y2="325"/>
+                <line x1="275" y1="20" x2="275" y2="325"/>
+                <line x1="375" y1="20" x2="375" y2="325"/>
+                <line x1="475" y1="20" x2="475" y2="325"/>
+                <line x1="575" y1="20" x2="575" y2="325"/>
+              </g>
+              <g fill="#64748b" font-size="10.5" text-anchor="middle">
+                <text x="175" y="343">0.00</text>
+                <text x="275" y="343">0.15</text>
+                <text x="375" y="343">0.30</text>
+                <text x="475" y="343">0.45</text>
+                <text x="575" y="343">0.60</text>
+              </g>
+
+              <!-- YOLOv8n Group -->
+              <text x="6" y="34" fill="#38bdf8" font-size="12" font-weight="800">YOLOv8n (12.23 MB FP32)</text>
+
+              <!-- FP32: 0.53229 -> x = 175 + (0.53229/0.60)*400 = 529.9 (w=354.9) -->
+              <text x="168" y="57" fill="#cbd5e1" font-size="11.5" text-anchor="end">FP32 Baseline</text>
+              <rect x="175" y="44" width="354.9" height="18" rx="4" fill="#475569"/>
+              <text x="536" y="57" fill="#e2e8f0" font-size="11" font-weight="700">0.532</text>
+
+              <!-- Naive INT8: 0.000 -->
+              <text x="168" y="82" fill="#fda4af" font-size="11.5" text-anchor="end">Naive INT8 PTQ</text>
+              <rect x="175" y="69" width="6" height="18" rx="3" fill="#f43f5e"/>
+              <text x="188" y="82" fill="#fda4af" font-size="11" font-weight="700">0.000 (Collapsed)</text>
+
+              <!-- A8W8 MinMax: 0.48835 -> w=325.6 -->
+              <text x="168" y="107" fill="#cbd5e1" font-size="11.5" text-anchor="end">A8W8 MinMax</text>
+              <rect x="175" y="94" width="325.6" height="18" rx="4" fill="#0284c7"/>
+              <text x="507" y="107" fill="#bae6fd" font-size="11" font-weight="700">0.488 (3.5 MB)</text>
+
+              <!-- A8W8 p99.99 Safe: 0.49279 -> w=328.5 -->
+              <text x="168" y="132" fill="#fde68a" font-size="11.5" text-anchor="end">QaaS A8W8 p99.99 Safe</text>
+              <rect x="175" y="119" width="328.5" height="18" rx="4" fill="#f59e0b"/>
+              <text x="510" y="132" fill="#fef3c7" font-size="11" font-weight="700">0.493 (+0.72 AP)</text>
+
+              <!-- QaaS v2 A16W8: 0.53215 -> w=354.8 -->
+              <text x="168" y="157" fill="#6ee7b7" font-size="11.5" font-weight="700" text-anchor="end">QaaS v2 A16W8</text>
+              <rect x="175" y="144" width="354.8" height="18" rx="4" fill="#10b981"/>
+              <text x="536" y="157" fill="#6ee7b7" font-size="11" font-weight="800">0.532 (99.97%)</text>
+
+              <!-- Divider -->
+              <line x1="6" y1="180" x2="612" y2="180" stroke="#1e293b" stroke-width="1"/>
+
+              <!-- YOLO11n Group -->
+              <text x="6" y="204" fill="#a78bfa" font-size="12" font-weight="800">YOLO11n (10.24 MB FP32)</text>
+
+              <!-- FP32: 0.57273 -> w=381.8 -->
+              <text x="168" y="227" fill="#cbd5e1" font-size="11.5" text-anchor="end">FP32 Baseline</text>
+              <rect x="175" y="214" width="381.8" height="18" rx="4" fill="#475569"/>
+              <text x="563" y="227" fill="#e2e8f0" font-size="11" font-weight="700">0.573</text>
+
+              <!-- A8W8 MinMax: 0.49439 -> w=329.6 -->
+              <text x="168" y="252" fill="#cbd5e1" font-size="11.5" text-anchor="end">A8W8 MinMax</text>
+              <rect x="175" y="239" width="329.6" height="18" rx="4" fill="#0284c7"/>
+              <text x="511" y="252" fill="#bae6fd" font-size="11" font-weight="700">0.494 (3.2 MB)</text>
+
+              <!-- A8W8 p99.99 Safe: 0.50311 -> w=335.4 -->
+              <text x="168" y="277" fill="#fde68a" font-size="11.5" text-anchor="end">QaaS A8W8 p99.99 Safe</text>
+              <rect x="175" y="264" width="335.4" height="18" rx="4" fill="#f59e0b"/>
+              <text x="517" y="277" fill="#fef3c7" font-size="11" font-weight="700">0.503 (+0.89 AP)</text>
+
+              <!-- QaaS v2 A16W8: 0.56995 -> w=380.0 -->
+              <text x="168" y="302" fill="#6ee7b7" font-size="11.5" font-weight="700" text-anchor="end">QaaS v2 A16W8</text>
+              <rect x="175" y="289" width="380.0" height="18" rx="4" fill="#10b981"/>
+              <text x="561" y="302" fill="#6ee7b7" font-size="11" font-weight="800">0.570 (99.51%)</text>
+            </svg>
+          </div>
+
+          <!-- Summary Table & Takeaways -->
+          <div style="display:flex; flex-direction:column; gap:14px;">
+            <div class="card" style="padding: 16px 18px;">
+              <table class="clean">
+                <thead>
+                  <tr>
+                    <th>Model / Recipe</th>
+                    <th class="num">mAP50</th>
+                    <th class="num">mAP50-95</th>
+                    <th class="num">Size</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr>
+                    <td><strong>YOLOv8n</strong> FP32</td>
+                    <td class="num">0.53229</td>
+                    <td class="num">0.38734</td>
+                    <td class="num">12.23 MB</td>
+                  </tr>
+                  <tr class="highlight-cyan">
+                    <td>YOLOv8n A8W8 Safe</td>
+                    <td class="num">0.49279</td>
+                    <td class="num">0.35336</td>
+                    <td class="num">3.50 MB</td>
+                  </tr>
+                  <tr class="highlight">
+                    <td>YOLOv8n v2 A16W8</td>
+                    <td class="num">0.53215</td>
+                    <td class="num">0.38611</td>
+                    <td class="num">4.94 MB</td>
+                  </tr>
+                  <tr>
+                    <td><strong>YOLO11n</strong> FP32</td>
+                    <td class="num">0.57273</td>
+                    <td class="num">0.41958</td>
+                    <td class="num">10.24 MB</td>
+                  </tr>
+                  <tr class="highlight-cyan">
+                    <td>YOLO11n A8W8 Safe</td>
+                    <td class="num">0.50311</td>
+                    <td class="num">0.35781</td>
+                    <td class="num">3.15 MB</td>
+                  </tr>
+                  <tr class="highlight">
+                    <td>YOLO11n v2 A16W8</td>
+                    <td class="num">0.56995</td>
+                    <td class="num">0.41608</td>
+                    <td class="num">3.26 MB</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div class="card emerald" style="padding: 15px 18px;">
+              <h3 style="font-size: 15px;">Why Customers Care</h3>
+              <ul>
+                <li><strong>No Blind Guesswork:</strong> Automatic outlier detection &amp; semantic block grouping replace weeks of manual trial-and-error.</li>
+                <li><strong>Every Silicon Tier Covered:</strong> Optimal accuracy whether the customer's NPU supports <code>A16W8</code> or only pure <code>A8W8</code>.</li>
+              </ul>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="slide-footer">
+        <span>05 · Verified Accuracy Benchmarks</span>
+        <span>All results reproducible via scripts/eval_coco_map.py</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 6: DEEP TECH DIFFERENTIATOR ==================== -->
+    <section class="slide" data-title="06. Deep-Tech Edge: Diagnostic Quantization Intelligence" data-notes="Explain why QaaS Engine beats naive quantizers. Share the concrete engineering insight we discovered on pure A8W8: naive p99.9 percentile clipping actually hurt mAP by 1.9-2.1 points because sparse positive object logits (<0.05% of cells) got clamped to 0.0! By diagnosing Box vs. Class SQNR and sparing sparse cv3/Softmax/attn tails at p99.99, we beat MinMax with zero extra FP32 layers.">
+      <div class="slide-top">
+        <div class="kicker">Technical Moat</div>
+        <div class="brand-mini"><strong>EdgeAILabz</strong> · QaaS ENGINE</div>
+      </div>
+      <h2>Diagnostic Intelligence vs. Black-Box Quantizers</h2>
+      <p class="subtitle">Standard PTQ tools fail silently because they optimize global tensor norms. QaaS Engine understands graph fusion, detection heads, and sparse activation tails.</p>
+
+      <div class="slide-body">
+        <div class="grid-2">
+          <div class="card hi">
+            <div style="margin-bottom: 10px;"><span class="tag cyan">Discovery #1 · Attention &amp; Outlier Guard</span></div>
+            <h3>Automatic Weight/Bias Explosion Catching</h3>
+            <p>On <code>YOLO11n</code>, dead-channel weights in <code>/model.10/m/m.0/attn/qkv/conv/Conv</code> create a <strong>5.97×10¹⁰</strong> bias-to-scale ratio that poisons downstream quantization.</p>
+            <ul>
+              <li><code>detect_weight_bias_outliers()</code> flags offending Conv/Gemm layers deterministically in seconds.</li>
+              <li>Semantic block grouping keeps whole coherent blocks (<code>attn</code>, <code>cv3</code>, SiLU triplets) in FP32 without breaking QDQ alignment.</li>
+              <li><strong>Result:</strong> <code>YOLO11n</code> Box SQNR jumps to <strong>40.3 dB</strong>, retaining <strong>99.51%</strong> of FP32 mAP at <strong>3.15×</strong> smaller size.</li>
+            </ul>
+          </div>
+
+          <div class="card" style="border-color: rgba(245, 158, 11, 0.45); background: linear-gradient(180deg, rgba(245, 158, 11, 0.12), rgba(15, 23, 42, 0.92));">
+            <div style="margin-bottom: 10px;"><span class="tag am">Discovery #2 · Pure INT8 (A8W8) NPUs</span></div>
+            <h3>Safe-Tail <code>p99.99</code> Clipping Breakthrough</h3>
+            <p>Why global <code>p99.9</code> clipping failed on pure INT8 detectors—and how QaaS Engine solved it:</p>
+            <ul>
+              <li><strong>Root Cause Found:</strong> <code>&lt;0.05%</code> of YOLO classification logits are positive (<code>&gt;0.0</code>); naive <code>p99.9</code> clamped them to <code>0.0</code>, dropping mAP50 by <code>1.9–2.1 pts</code>.</li>
+              <li><strong>Surgical Fix:</strong> <code>a8w8_p9999_safe</code> clips backbone/neck outliers at <code>99.99%</code> (4096 bins) while keeping exact <code>MinMax</code> on sparse <code>cv3</code>, <code>Softmax</code>, and <code>/attn/</code> tails.</li>
+              <li><strong>Result:</strong> Cuts pure-INT8 <code>mAP50-95</code> drop by <strong>12.6%–17.5%</strong> over MinMax with <strong>zero extra FP32 layers</strong>.</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="grid-3" style="margin-top: 18px;">
+          <div class="card" style="padding: 15px 18px;">
+            <h3 style="font-size: 14.5px;">Fusion-Safe Exclusions</h3>
+            <p style="font-size: 13px;">Resolves <code>quant_producer</code> so fused activations exclude the parent <code>Conv</code>/<code>MatMul</code>—never shattering graph fusion.</p>
+          </div>
+          <div class="card" style="padding: 15px 18px;">
+            <h3 style="font-size: 14.5px;">Box vs. Class Decomposition</h3>
+            <p style="font-size: 13px;">Separates coordinate localization SQNR from classification logit SQNR so hidden head degradation never slips past QA.</p>
+          </div>
+          <div class="card" style="padding: 15px 18px;">
+            <h3 style="font-size: 14.5px;">Revert-on-Regression Safety</h3>
+            <p style="font-size: 13px;">Stage-3 greedy optimization validates every candidate against end-to-end drift and automatically reverts any regression.</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="slide-footer">
+        <span>06 · Deep-Tech Differentiators</span>
+        <span>Built for Production Embedded Accuracy Governance</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 7: PYTHON -> C++ VISION ==================== -->
+    <section class="slide" data-title="07. Expansion: Full Python-to-C++ Embedded Porting" data-notes="This is the pivotal product expansion slide. Customers love high-accuracy quantized models, but their full product is written in Python (camera ingest, OpenCV/NumPy preprocessing, NMS, tracking, alarms, REST/MQTT/CAN). Show the stark architectural transformation from Python prototype to native C++17/20 embedded binary.">
+      <div class="slide-top">
+        <div class="kicker">Strategic Expansion</div>
+        <div class="brand-mini"><strong>QaaS</strong> ENGINE → APP-PORT C++</div>
+      </div>
+      <h2>Beyond the Model: Full <span class="grad-text">Python-to-C++</span> Embedded Porting</h2>
+      <p class="subtitle">Extending QaaS Engine from neural-network quantization to automated, parity-verified porting of entire Python AI applications into production C++17/20.</p>
+
+      <div class="slide-body">
+        <!-- Before vs After SVG Architecture -->
+        <svg viewBox="0 0 1168 335" width="100%" height="335" xmlns="http://www.w3.org/2000/svg">
+          <defs>
+            <marker id="arrRed" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#f43f5e"/>
+            </marker>
+            <marker id="arrEm" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 0 1 L 10 5 L 0 9 z" fill="#10b981"/>
+            </marker>
+          </defs>
+
+          <!-- TOP BAND: PYTHON PROTOTYPE -->
+          <rect x="6" y="10" width="1156" height="135" rx="12" fill="#1b1020" fill-opacity="0.72" stroke="#f43f5e" stroke-opacity="0.38"/>
+          <text x="24" y="36" fill="#fb7185" font-size="12" font-weight="800" letter-spacing="1.2">TODAY: PYTHON PROTOTYPE STACK (HIGH RAM · GIL JITTER · FRAGILE DEPLOYMENT)</text>
+
+          <rect x="24" y="52" width="190" height="72" rx="8" fill="#1e293b" stroke="#f43f5e" stroke-opacity="0.4"/>
+          <text x="119" y="78" fill="#fff" font-size="13.5" font-weight="700" text-anchor="middle">Camera / Video I/O</text>
+          <text x="119" y="98" fill="#94a3b8" font-size="11.5" text-anchor="middle">cv2.VideoCapture / PIL</text>
+          <text x="119" y="114" fill="#fda4af" font-size="10.5" text-anchor="middle">CPU copies + GIL locks</text>
+
+          <line x1="214" y1="88" x2="244" y2="88" stroke="#f43f5e" stroke-width="2" marker-end="url(#arrRed)"/>
+
+          <rect x="248" y="52" width="190" height="72" rx="8" fill="#1e293b" stroke="#f43f5e" stroke-opacity="0.4"/>
+          <text x="343" y="78" fill="#fff" font-size="13.5" font-weight="700" text-anchor="middle">NumPy Pre-Proc</text>
+          <text x="343" y="98" fill="#94a3b8" font-size="11.5" text-anchor="middle">Letterbox, RGB, HWC→CHW</text>
+          <text x="343" y="114" fill="#fda4af" font-size="10.5" text-anchor="middle">Temp array allocations</text>
+
+          <line x1="438" y1="88" x2="468" y2="88" stroke="#f43f5e" stroke-width="2" marker-end="url(#arrRed)"/>
+
+          <rect x="472" y="52" width="190" height="72" rx="8" fill="#1e293b" stroke="#f43f5e" stroke-opacity="0.4"/>
+          <text x="567" y="78" fill="#fff" font-size="13.5" font-weight="700" text-anchor="middle">Python DL Runtime</text>
+          <text x="567" y="98" fill="#94a3b8" font-size="11.5" text-anchor="middle">PyTorch / ORT-Python</text>
+          <text x="567" y="114" fill="#fda4af" font-size="10.5" text-anchor="middle">FP32 / unverified PTQ</text>
+
+          <line x1="662" y1="88" x2="692" y2="88" stroke="#f43f5e" stroke-width="2" marker-end="url(#arrRed)"/>
+
+          <rect x="696" y="52" width="205" height="72" rx="8" fill="#1e293b" stroke="#f43f5e" stroke-opacity="0.4"/>
+          <text x="798" y="78" fill="#fff" font-size="13.5" font-weight="700" text-anchor="middle">Post-Proc &amp; Logic</text>
+          <text x="798" y="98" fill="#94a3b8" font-size="11.5" text-anchor="middle">NMS, ByteTrack, Rules</text>
+          <text x="798" y="114" fill="#fda4af" font-size="10.5" text-anchor="middle">Slow loops, GC pauses</text>
+
+          <rect x="922" y="52" width="222" height="72" rx="8" fill="#2a121b" stroke="#f43f5e" stroke-opacity="0.55"/>
+          <text x="1033" y="76" fill="#fda4af" font-size="13" font-weight="800" text-anchor="middle">Deployment Reality</text>
+          <text x="1033" y="96" fill="#e2e8f0" font-size="11.5" text-anchor="middle">500 MB–2 GB RAM · Slow boot</text>
+          <text x="1033" y="114" fill="#e2e8f0" font-size="11.5" text-anchor="middle">Unpredictable p99 latency</text>
+
+          <!-- MIDDLE TRANSFORM BAR -->
+          <rect x="274" y="156" width="620" height="32" rx="16" fill="#0f2942" stroke="#38bdf8" stroke-width="1.5"/>
+          <text x="584" y="177" fill="#38bdf8" font-size="12.5" font-weight="800" text-anchor="middle">▼   QaaS Engine: Automated Quantization + Python→C++ Transpilation + Golden Parity   ▼</text>
+
+          <!-- BOTTOM BAND: NATIVE C++ EMBEDDED -->
+          <rect x="6" y="198" width="1156" height="132" rx="12" fill="#091f21" fill-opacity="0.78" stroke="#10b981" stroke-opacity="0.5"/>
+          <text x="24" y="224" fill="#34d399" font-size="12" font-weight="800" letter-spacing="1.2">WITH QaaS PLATFORM: PRODUCTION EMBEDDED C++17/20 STACK (ZERO-GIL · DETERMINISTIC · NPU-NATIVE)</text>
+
+          <rect x="24" y="238" width="190" height="76" rx="8" fill="#0f2336" stroke="#10b981" stroke-opacity="0.5"/>
+          <text x="119" y="264" fill="#fff" font-size="13.5" font-weight="700" text-anchor="middle">Zero-Copy Ingest</text>
+          <text x="119" y="284" fill="#a7f3d0" font-size="11.5" text-anchor="middle">V4L2 / GStreamer / DMA</text>
+          <text x="119" y="302" fill="#94a3b8" font-size="10.5" text-anchor="middle">Ring-buffered C++ frames</text>
+
+          <line x1="214" y1="276" x2="244" y2="276" stroke="#10b981" stroke-width="2" marker-end="url(#arrEm)"/>
+
+          <rect x="248" y="238" width="190" height="76" rx="8" fill="#0f2336" stroke="#10b981" stroke-opacity="0.5"/>
+          <text x="343" y="264" fill="#fff" font-size="13.5" font-weight="700" text-anchor="middle">SIMD C++ Kernels</text>
+          <text x="343" y="284" fill="#a7f3d0" font-size="11.5" text-anchor="middle">ARM NEON / AVX / OpenCV</text>
+          <text x="343" y="302" fill="#94a3b8" font-size="10.5" text-anchor="middle">Pre-allocated arena memory</text>
+
+          <line x1="438" y1="276" x2="468" y2="276" stroke="#10b981" stroke-width="2" marker-end="url(#arrEm)"/>
+
+          <rect x="472" y="238" width="190" height="76" rx="8" fill="#0f2336" stroke="#10b981" stroke-opacity="0.5"/>
+          <text x="567" y="264" fill="#fff" font-size="13.5" font-weight="700" text-anchor="middle">NPU Native C++ API</text>
+          <text x="567" y="284" fill="#a7f3d0" font-size="11.5" text-anchor="middle">HailoRT / TRT / QNN / ORT</text>
+          <text x="567" y="302" fill="#94a3b8" font-size="10.5" text-anchor="middle">QaaS A16W8 / A8W8 Safe</text>
+
+          <line x1="662" y1="276" x2="692" y2="276" stroke="#10b981" stroke-width="2" marker-end="url(#arrEm)"/>
+
+          <rect x="696" y="238" width="205" height="76" rx="8" fill="#0f2336" stroke="#10b981" stroke-opacity="0.5"/>
+          <text x="798" y="264" fill="#fff" font-size="13.5" font-weight="700" text-anchor="middle">Native C++17 App</text>
+          <text x="798" y="284" fill="#a7f3d0" font-size="11.5" text-anchor="middle">Decode, NMS, Tracker, I/O</text>
+          <text x="798" y="302" fill="#94a3b8" font-size="10.5" text-anchor="middle">ROS2 / CAN / MQTT / REST</text>
+
+          <rect x="922" y="238" width="222" height="76" rx="8" fill="#0b3027" stroke="#10b981" stroke-opacity="0.7"/>
+          <text x="1033" y="262" fill="#6ee7b7" font-size="13" font-weight="800" text-anchor="middle">Production Edge Outcome</text>
+          <text x="1033" y="282" fill="#ecfdf5" font-size="11.5" text-anchor="middle">Single Binary · &lt;50 MB RAM</text>
+          <text x="1033" y="300" fill="#ecfdf5" font-size="11.5" text-anchor="middle">Deterministic p99 · Golden Parity</text>
+        </svg>
+
+        <div class="card" style="margin-top: 12px; padding: 13px 20px; display:flex; align-items:center; justify-content:space-between;">
+          <div style="font-size: 13.8px; color: #cbd5e1;">
+            <strong style="color: var(--emerald);">Unified Value Proposition:</strong> Customers keep developing rapidly in Python; <strong>QaaS</strong> compiles both the <em>neural graph</em> and the <em>surrounding application</em> into verified embedded C++.
+          </div>
+          <span class="tag em">Full-Stack Edge</span>
+        </div>
+      </div>
+
+      <div class="slide-footer">
+        <span>07 · Python-to-C++ Embedded Application Vision</span>
+        <span>Eliminating the Python Wall in Production Edge AI</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 8: PYTHON-TO-C++ ENGINE DESIGN ==================== -->
+    <section class="slide" data-title="08. Python-to-C++ Porting Architecture & Parity" data-notes="Explain HOW the Python-to-C++ extension is engineered credibly—not magic hand-waving, but a disciplined 4-step workflow mirroring QaaS Engine's contract-first design: (1) App graph & AST profiling, (2) Modular C++17 kernel & adapter synthesis, (3) Automated Golden Tensor/Output Parity harness comparing Python vs C++, and (4) Cross-compilation & HIL regression gates.">
+      <div class="slide-top">
+        <div class="kicker">How Python → C++ Porting Works</div>
+        <div class="brand-mini"><strong>QaaS</strong> APP-PORT C++</div>
+      </div>
+      <h2>Contract-First Python-to-C++ Porting With Golden Parity</h2>
+      <p class="subtitle">We apply the same automated numerical verification that solved QDQ quantization to guarantee your ported C++ application matches Python behavior.</p>
+
+      <div class="slide-body">
+        <div class="grid-4">
+          <div class="card hi">
+            <div style="display:flex; align-items:center; gap:10px; margin-bottom:12px;">
+              <span class="step-num">1</span>
+              <span class="tag cyan">Analyze</span>
+            </div>
+            <h3>App Profiling &amp; Decomposition</h3>
+            <ul>
+              <li>Inspect Python AST, NumPy/OpenCV calls, and dataflow boundaries.</li>
+              <li>Separate <strong>Model Graph</strong>, <strong>Pre/Post Kernels</strong>, and <strong>App State / I/O</strong>.</li>
+              <li>Flag dynamic Python patterns &amp; heap hot-spots early.</li>
+            </ul>
+          </div>
+
+          <div class="card emerald">
+            <div style="display:flex; align-items:center; gap:10px; margin-bottom:12px;">
+              <span class="step-num">2</span>
+              <span class="tag em">Synthesize</span>
+            </div>
+            <h3>C++17/20 Code &amp; Kernel Mapping</h3>
+            <ul>
+              <li>Map vision ops (<code>letterbox</code>, resize, normalize, DFL, class-aware NMS, trackers) to pre-verified NEON/AVX C++ libraries.</li>
+              <li>Generate clean, human-readable C++17 application glue (RAII, zero-copy buffers, lock-free queues).</li>
+              <li>Bind target NPU C++ SDK via unified <code>InferenceBackend</code> interface.</li>
+            </ul>
+          </div>
+
+          <div class="card violet">
+            <div style="display:flex; align-items:center; gap:10px; margin-bottom:12px;">
+              <span class="step-num">3</span>
+              <span class="tag vi">Verify</span>
+            </div>
+            <h3>Automated Golden Parity Harness</h3>
+            <ul>
+              <li>Record reference tensors, boxes, track IDs, and app outputs from the Python reference app.</li>
+              <li>Run identical test vectors through the compiled C++ binary.</li>
+              <li>Gate builds on <strong>SQNR / NMSE</strong>, bounding-box IoU, and <strong>mAP delta</strong> thresholds.</li>
+            </ul>
+          </div>
+
+          <div class="card" style="border-color: rgba(245,158,11,0.4);">
+            <div style="display:flex; align-items:center; gap:10px; margin-bottom:12px;">
+              <span class="step-num">4</span>
+              <span class="tag am">Package</span>
+            </div>
+            <h3>Cross-Compile &amp; Edge Telemetry</h3>
+            <ul>
+              <li>Emit CMake / Yocto / ROS2 / Docker cross-build kits for <code>aarch64</code> &amp; <code>x86_64</code>.</li>
+              <li>Automated hardware-in-the-loop (HIL) latency (<code>p50</code>/<code>p95</code>/<code>p99</code>), peak RSS, and FPS/W diff reports.</li>
+              <li>Audit-ready artifact bundle for OEM &amp; automotive handoff.</li>
+            </ul>
+          </div>
+        </div>
+
+        <div class="card" style="margin-top: 18px; padding: 14px 20px; display:flex; align-items:center; justify-content:space-between; gap: 18px;">
+          <div style="font-size: 13.5px; color: var(--text-muted);">
+            <strong style="color:#fff;">Design Principle:</strong> Generate <strong style="color:var(--cyan);">maintainable, idiomatic C++17</strong> your embedded team can own, audit, and certify—never obfuscated machine code.
+          </div>
+          <div style="display:flex; gap:8px; flex-shrink:0;">
+            <span class="tag cyan">C++17 / C++20</span>
+            <span class="tag em">CMake + ROS2</span>
+            <span class="tag vi">MISRA-Ready Path</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="slide-footer">
+        <span>08 · Python-to-C++ Porting Engine</span>
+        <span>Deterministic Parity · Auditable Native C++ Output</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 9: MARKETS & SILICON ==================== -->
+    <section class="slide" data-title="09. Target Verticals & Multi-Silicon Ecosystem" data-notes="Show buyers where QaaS Engine lands immediately: Industrial Vision, Robotics/Drones, Smart Edge Analytics, and Automotive ADAS. Below, show the multi-silicon backend strategy: CPU ORT verified today, Hailo DFC IPC worker v1.0 built, and clean adapter roadmap for TensorRT, Qualcomm QNN, TI TIDL, and Rockchip RKNN.">
+      <div class="slide-top">
+        <div class="kicker">Market Focus &amp; Silicon Matrix</div>
+        <div class="brand-mini"><strong>EdgeAILabz</strong> · QaaS ENGINE</div>
+      </div>
+      <h2>Target Industries &amp; Multi-Silicon Ecosystem</h2>
+      <p class="subtitle">Designed for OEMs, Tier-1 suppliers, and Edge AI teams shipping vision &amp; perception software onto power- and cost-constrained hardware.</p>
+
+      <div class="slide-body">
+        <div class="grid-4" style="margin-bottom: 18px;">
+          <div class="card">
+            <div style="margin-bottom:8px;"><span class="tag cyan">Industrial Vision</span></div>
+            <h3>Smart Factory &amp; QC</h3>
+            <p>High-speed defect detection, PCB &amp; packaging inspection on smart cameras and fanless edge IPCs requiring deterministic C++ pipelines.</p>
+          </div>
+          <div class="card">
+            <div style="margin-bottom:8px;"><span class="tag em">Robotics &amp; Drones</span></div>
+            <h3>AMR &amp; UAV Perception</h3>
+            <p>Low-SWaP <code>aarch64</code> + NPU stacks needing native C++ ROS2 nodes, tight RAM budgets, and zero Python GC stalls in control loops.</p>
+          </div>
+          <div class="card">
+            <div style="margin-bottom:8px;"><span class="tag am">Smart Edge Boxes</span></div>
+            <h3>Retail &amp; Security AI</h3>
+            <p>Multi-stream analytics on Hailo-8, RK3588, and Orin Nano where pure <code>A8W8</code> &amp; C++ zero-copy decode double streams per watt.</p>
+          </div>
+          <div class="card">
+            <div style="margin-bottom:8px;"><span class="tag vi">Automotive &amp; MedTech</span></div>
+            <h3>Regulated Edge AI</h3>
+            <p>ADAS, DMS, and medical imaging teams needing SHA-256 calibration provenance, held-out accuracy reports, and auditable C++ codebases.</p>
+          </div>
+        </div>
+
+        <div class="card hi" style="padding: 16px 20px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+            <strong style="font-size: 14.5px; color:#fff;">Multi-Silicon Target Matrix (Isolated Backend Adapters)</strong>
+            <span style="font-size: 12px; color: var(--cyan);">Core Engine = 0 Vendor Dependencies</span>
+          </div>
+          <table class="clean">
+            <thead>
+              <tr>
+                <th>Target Silicon / Runtime</th>
+                <th>Preferred Precision</th>
+                <th>Adapter Status</th>
+                <th>C++ Embedded Runtime Target</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr class="highlight">
+                <td><strong>CPU ONNX Runtime</strong> (x86 / ARM64)</td>
+                <td><code>A16W8</code> &amp; <code>A8W8 Safe</code></td>
+                <td><span class="ok">Verified Today</span></td>
+                <td>ORT C++ API + NEON/AVX</td>
+              </tr>
+              <tr class="highlight-cyan">
+                <td><strong>Hailo-8 / Hailo-10</strong> (Hailo DFC)</td>
+                <td><code>A16W8</code> / <code>A8W8</code></td>
+                <td><span class="ok">IPC Worker v1.0 Ready</span></td>
+                <td>HailoRT C++ Async API</td>
+              </tr>
+              <tr>
+                <td><strong>NVIDIA Jetson / Orin</strong> (TensorRT)</td>
+                <td>INT8 / FP16 Mixed</td>
+                <td><span class="warn">Phase 2 Adapter</span></td>
+                <td>TensorRT C++ + DeepStream/CUDA</td>
+              </tr>
+              <tr>
+                <td><strong>Qualcomm QNN / TI TIDL / Rockchip RKNN</strong></td>
+                <td><code>A16W8</code> (QNN/TIDL) · <code>A8W8 Safe</code> (RKNN)</td>
+                <td><span class="warn">Phase 2–3 Adapters</span></td>
+                <td>QNN / TIDL / RKNN Native C++ SDKs</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="slide-footer">
+        <span>09 · Target Verticals &amp; Hardware Matrix</span>
+        <span>Write Once in Python · Quantize &amp; Port Across Any Edge Silicon</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 10: COMPETITIVE ADVANTAGE ==================== -->
+    <section class="slide" data-title="10. Competitive Differentiation" data-notes="Compare QaaS Engine directly against the two alternatives customers consider today: (1) Manual in-house porting or services agencies, and (2) Vendor-supplied NPU toolkits like TensorRT, Hailo DFC, QNN, or TIDL. Highlight that QaaS complements vendor compilers while eliminating vendor lock-in and covering the entire Python-to-C++ application.">
+      <div class="slide-top">
+        <div class="kicker">Competitive Landscape</div>
+        <div class="brand-mini"><strong>EdgeAILabz</strong> · QaaS ENGINE</div>
+      </div>
+      <h2>Why Embedded AI Teams Choose QaaS Engine</h2>
+      <p class="subtitle">Vendor SDKs stop at the model graph and lock you to one chip. Manual porting is slow and error-prone. QaaS automates accuracy and full-stack C++ delivery.</p>
+
+      <div class="slide-body">
+        <div class="card" style="padding: 18px 22px;">
+          <table class="clean" style="font-size: 13.5px;">
+            <thead>
+              <tr>
+                <th style="width: 26%;">Capability</th>
+                <th style="width: 23%;">Manual Porting<br/><span style="font-weight:500; color:var(--text-dim); text-transform:none;">In-House / Agencies</span></th>
+                <th style="width: 23%;">Vendor NPU SDKs<br/><span style="font-weight:500; color:var(--text-dim); text-transform:none;">TRT / DFC / QNN / TIDL</span></th>
+                <th style="width: 28%; color: var(--emerald);">QaaS Engine Platform<br/><span style="font-weight:500; color:#6ee7b7; text-transform:none;">Quantization + C++ Porting</span></th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td><strong>Time to Production Edge</strong></td>
+                <td><span class="bad">3–6 months</span> per app</td>
+                <td><span class="warn">4–8 weeks</span> (model only)</td>
+                <td><span class="ok">2–4 weeks</span> (model + C++ app)</td>
+              </tr>
+              <tr>
+                <td><strong>Multi-Silicon Portability</strong></td>
+                <td><span class="bad">Full rewrite</span> per chip</td>
+                <td><span class="bad">Locked</span> to single vendor</td>
+                <td><span class="ok">Hardware-agnostic core</span> + isolated bridges</td>
+              </tr>
+              <tr>
+                <td><strong>Accuracy Root-Cause Diagnostics</strong></td>
+                <td><span class="bad">Ad-hoc debugging</span></td>
+                <td><span class="warn">Black-box failures</span></td>
+                <td><span class="ok">Box/Class SQNR, outlier scan &amp; block rollback</span></td>
+              </tr>
+              <tr>
+                <td><strong>Pure-INT8 (A8W8) Optimization</strong></td>
+                <td><span class="warn">Manual trial &amp; error</span></td>
+                <td><span class="warn">Generic MinMax / Entropy</span></td>
+                <td><span class="ok">Safe-tail p99.99 (+0.89 AP, 0 FP32 layers)</span></td>
+              </tr>
+              <tr>
+                <td><strong>Full Python → C++ App Porting</strong></td>
+                <td><span class="warn">Expensive manual C++</span></td>
+                <td><span class="bad">Not covered</span></td>
+                <td><span class="ok">Automated C++17 synthesis + golden parity</span></td>
+              </tr>
+              <tr>
+                <td><strong>Audit &amp; Split Governance</strong></td>
+                <td><span class="bad">Rarely standardized</span></td>
+                <td><span class="bad">No split-hygiene enforcement</span></td>
+                <td><span class="ok">SHA-256 manifests + held-out mAP diff reports</span></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="grid-3" style="margin-top: 16px;">
+          <div class="card emerald" style="padding: 14px 18px;">
+            <div class="kpi-num" style="font-size: 28px; color: var(--emerald);">5× Faster</div>
+            <div class="kpi-label">Engineering cycle from validated Python prototype to embedded C++ release</div>
+          </div>
+          <div class="card hi" style="padding: 14px 18px;">
+            <div class="kpi-num" style="font-size: 28px; color: var(--cyan);">Zero Lock-In</div>
+            <div class="kpi-label">Switch NPU vendors for BOM or supply resilience without rewriting your pipeline</div>
+          </div>
+          <div class="card violet" style="padding: 14px 18px;">
+            <div class="kpi-num" style="font-size: 28px; color: var(--violet);">Provable Quality</div>
+            <div class="kpi-label">Every model and C++ binary ships with reproducible parity &amp; latency telemetry</div>
+          </div>
+        </div>
+      </div>
+
+      <div class="slide-footer">
+        <span>10 · Competitive Advantage</span>
+        <span>Complementing Silicon SDKs · Replacing Brittle Manual Porting</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 11: ROADMAP & BUSINESS MODEL ==================== -->
+    <section class="slide" data-title="11. Product Roadmap & Go-To-Market Model" data-notes="Present a clear, credible 3-phase execution roadmap grounded in what exists today, paired with 3 commercial revenue streams: Turnkey Porting-as-a-Service (fast cash flow + customer discovery), Enterprise Platform Licensing (recurring ARR), and Silicon/OEM Partner Bundling (distribution leverage).">
+      <div class="slide-top">
+        <div class="kicker">Execution &amp; Commercialization</div>
+        <div class="brand-mini"><strong>EdgeAILabz</strong> · QaaS ENGINE</div>
+      </div>
+      <h2>Product Roadmap &amp; Go-To-Market Strategy</h2>
+      <p class="subtitle">Land with high-ROI deep-learning quantization today; expand into sticky, recurring full-application Python-to-C++ embedded porting.</p>
+
+      <div class="slide-body">
+        <!-- Roadmap Row -->
+        <div class="grid-3" style="margin-bottom: 18px;">
+          <div class="card emerald">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+              <span class="tag em">Phase 1 · Live Now</span>
+              <span style="font-size:11.5px; color:var(--emerald); font-weight:700;">SHIPPED</span>
+            </div>
+            <h3>QaaS Core Quantization</h3>
+            <ul>
+              <li>ONNX audit, QDQ sensitivity, outlier detector &amp; semantic block optimizer.</li>
+              <li><code>A16W8</code> &amp; pure-<code>A8W8</code> safe-tail <code>p99.99</code> recipes.</li>
+              <li>Held-out COCO evaluator &amp; Hailo IPC worker v1.0.</li>
+            </ul>
+          </div>
+
+          <div class="card hi">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+              <span class="tag cyan">Phase 2 · Q2–Q3</span>
+              <span style="font-size:11.5px; color:var(--cyan); font-weight:700;">MULTI-NPU + C++ SDK</span>
+            </div>
+            <h3>Multi-Silicon &amp; C++ Vision Runtime</h3>
+            <ul>
+              <li>Folded &amp; split-head ONNX exports for Hailo, TensorRT, QNN, TI TIDL.</li>
+              <li>Pre-built C++17 vision library (NEON letterbox, decode, NMS, trackers).</li>
+              <li>Automated Python-vs-C++ Golden Parity CLI &amp; <code>qaas compare</code>.</li>
+            </ul>
+          </div>
+
+          <div class="card violet">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+              <span class="tag vi">Phase 3 · Q4+</span>
+              <span style="font-size:11.5px; color:var(--violet); font-weight:700;">FULL APP-PORT</span>
+            </div>
+            <h3>QaaS AppPort C++ Studio</h3>
+            <ul>
+              <li>Automated Python-to-C++17 app synthesis (AST/IR + verified kernels).</li>
+              <li>Zero-copy V4L2/GStreamer/ROS2 templates &amp; CMake/Yocto packaging.</li>
+              <li>CI/CD hardware-in-the-loop (HIL) latency, RAM &amp; thermal gating.</li>
+            </ul>
+          </div>
+        </div>
+
+        <!-- Monetization Row -->
+        <div class="card" style="padding: 18px 22px;">
+          <div style="font-size: 13px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--amber); margin-bottom: 12px;">Commercial Revenue Streams</div>
+          <div class="grid-3">
+            <div style="border-right: 1px solid var(--border); padding-right: 16px;">
+              <h3 style="font-size: 15px; color: #fff; margin-bottom: 5px;">1. Porting-as-a-Service (NRE)</h3>
+              <p style="font-size: 13px;">Turnkey 2–4 week sprint to quantize &amp; port a customer's Python AI pipeline to production C++ on their target board. Fast revenue + real-world kernel library growth.</p>
+            </div>
+            <div style="border-right: 1px solid var(--border); padding-right: 16px;">
+              <h3 style="font-size: 15px; color: #fff; margin-bottom: 5px;">2. Enterprise Platform License</h3>
+              <p style="font-size: 13px;">Annual per-seat / CI-runner subscription for on-prem CLI, multi-NPU adapters, C++ SDK runtime, and automated accuracy regression gates.</p>
+            </div>
+            <div>
+              <h3 style="font-size: 15px; color: #fff; margin-bottom: 5px;">3. Silicon &amp; OEM Partnerships</h3>
+              <p style="font-size: 13px;">Co-sell / OEM bundling with NPU &amp; SOM vendors (Hailo, TI, Qualcomm, embedded board makers) to accelerate customer onboarding onto their silicon.</p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="slide-footer">
+        <span>11 · Roadmap &amp; Business Model</span>
+        <span>Land with Quantization Services · Expand to Recurring Platform ARR</span>
+      </div>
+    </section>
+
+    <!-- ==================== SLIDE 12: CALL TO ACTION ==================== -->
+    <section class="slide" data-title="12. 2-Week Proof-of-Value Pilot" data-notes="Close with a low-friction, concrete 2-week Proof-of-Value offer. Ask the prospect to bring 1 model + their Python inference script + target hardware constraint. Customize the bottom contact block with your company name, email, and demo URL before sending.">
+      <div class="slide-top">
+        <div class="kicker">Get Started</div>
+        <div class="brand-mini"><strong>EdgeAILabz</strong> · QaaS ENGINE</div>
+      </div>
+
+      <div class="slide-body">
+        <div class="grid-2-wide" style="align-items: center; gap: 30px;">
+          <div>
+            <span class="tag em" style="margin-bottom: 14px;">Low-Risk Entry Offer</span>
+            <h1 style="font-size: 46px; margin-bottom: 14px;">Launch a <span class="grad-text">2-Week</span><br/>Embedded Porting Pilot.</h1>
+            <p class="subtitle" style="margin-bottom: 20px;">
+              Bring <strong>one Python deep-learning application</strong>, a sample validation set, and your target edge hardware. We prove accuracy retention and deliver a concrete native C++ porting blueprint.
+            </p>
+
+            <div class="card hi" style="padding: 18px 20px;">
+              <h3 style="font-size: 15.5px; color: var(--cyan); margin-bottom: 8px;">What You Receive in 14 Days</h3>
+              <ul>
+                <li><strong>Quantization Audit &amp; Pareto Report:</strong> Full <code>A8W8 Safe</code> vs. <code>A16W8</code> accuracy, SQNR, size &amp; latency benchmarks on held-out data.</li>
+                <li><strong>Optimized Edge Model + Policy:</strong> Reproducible ONNX QDQ model, calibration SHA-256 manifest, and vendor compiler readiness check.</li>
+                <li><strong>Python → C++ Porting Blueprint:</strong> Pipeline hotspot breakdown, C++17 runtime architecture, and target FPS / RAM projection.</li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="card" style="padding: 26px 26px; border-color: rgba(56, 189, 248, 0.38);">
+            <div style="font-size: 12px; font-weight: 700; letter-spacing: 0.12em; text-transform: uppercase; color: var(--cyan); margin-bottom: 12px;">Pilot Timeline</div>
+
+            <div style="display:flex; flex-direction:column; gap: 14px;">
+              <div style="display:flex; gap: 12px; align-items:flex-start;">
+                <span class="step-num">W1</span>
+                <div>
+                  <strong style="color:#fff; font-size:14.5px;">Week 1 · Audit &amp; Quantization Sweep</strong>
+                  <p style="font-size:12.8px;">ONNX graph audit, stratified calibration, sensitivity &amp; outlier diagnosis, Pareto optimization (<code>A8W8</code> / <code>A16W8</code>).</p>
+                </div>
+              </div>
+              <div style="display:flex; gap: 12px; align-items:flex-start;">
+                <span class="step-num">W2</span>
+                <div>
+                  <strong style="color:#fff; font-size:14.5px;">Week 2 · Parity, C++ Blueprint &amp; Demo</strong>
+                  <p style="font-size:12.8px;">Held-out mAP/accuracy sign-off, Python app profiling, C++17 porting spec &amp; live technical review with your embedded team.</p>
+                </div>
+              </div>
+            </div>
+
+            <div style="margin-top: 22px; padding-top: 16px; border-top: 1px solid var(--border);">
+              <div style="font-size: 12px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: var(--emerald); margin-bottom: 8px;">Contact &amp; Live Demo</div>
+              <p style="font-size: 13.5px; color: #e2e8f0; line-height: 1.7;">
+                <strong>Company:</strong> EdgeAILabz<br/>
+                <strong>Product:</strong> QaaS Engine<br/>
+                <strong>Email:</strong> <code>edgeailabz@gmail.com</code><br/>
+                <strong>Repo:</strong> <code>github.com/gtsubash/qaas_engine</code>
+              </p>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="slide-footer">
+        <span>12 · Next Steps &amp; Pilot Program</span>
+        <span>QaaS Engine · From Python AI Prototypes to Production Embedded C++</span>
+      </div>
+    </section>
+
+  </div>
+</div>
+
+<!-- Speaker Notes Drawer -->
+<div id="notes-drawer">
+  <div class="notes-title">Speaker Notes</div>
+  <div id="notes-content"></div>
+</div>
+
+<!-- Navigation HUD -->
+<div id="hud">
+  <button id="btn-prev" title="Previous (Left Arrow)">← Prev</button>
+  <span id="slide-counter" style="min-width: 58px; text-align:center; font-weight:700; color:#fff;">1 / 12</span>
+  <button id="btn-next" title="Next (Right Arrow / Space)">Next →</button>
+  <button id="btn-notes" title="Toggle Speaker Notes (N)">Notes</button>
+  <button id="btn-grid" title="Slide Overview (G)">Grid</button>
+  <button id="btn-print" title="Print / Save as PDF">PDF</button>
+</div>
+
+<script>
+(function () {
+  const deck = document.getElementById("deck");
+  const slides = Array.from(document.querySelectorAll(".slide"));
+  const counter = document.getElementById("slide-counter");
+  const progress = document.getElementById("progress-bar");
+  const notesDrawer = document.getElementById("notes-drawer");
+  const notesContent = document.getElementById("notes-content");
+  let idx = 0;
+
+  function scaleDeck() {
+    if (document.body.classList.contains("overview")) {
+      deck.style.transform = "none";
+      return;
+    }
+    const pad = 28;
+    const scaleX = (window.innerWidth - pad) / 1280;
+    const scaleY = (window.innerHeight - pad - 36) / 720;
+    const scale = Math.min(scaleX, scaleY, 1.35);
+    deck.style.transform = `scale(${Math.max(scale, 0.25)})`;
+  }
+
+  function render(newIdx) {
+    idx = Math.max(0, Math.min(slides.length - 1, newIdx));
+    slides.forEach((s, i) => {
+      s.classList.toggle("active", i === idx);
+      s.classList.toggle("prev", i < idx);
+    });
+    counter.textContent = `${idx + 1} / ${slides.length}`;
+    progress.style.width = `${((idx + 1) / slides.length) * 100}%`;
+    notesContent.textContent = slides[idx].dataset.notes || "";
+    if (history.replaceState) {
+      history.replaceState(null, "", `#slide-${idx + 1}`);
+    }
+  }
+
+  // Initial hash support
+  const hashMatch = window.location.hash.match(/^#slide-(\d+)$/);
+  if (hashMatch) {
+    const parsed = parseInt(hashMatch[1], 10) - 1;
+    if (!Number.isNaN(parsed)) idx = Math.max(0, Math.min(slides.length - 1, parsed));
+  }
+
+  document.getElementById("btn-prev").addEventListener("click", () => render(idx - 1));
+  document.getElementById("btn-next").addEventListener("click", () => render(idx + 1));
+  document.getElementById("btn-notes").addEventListener("click", () => notesDrawer.classList.toggle("open"));
+  document.getElementById("btn-grid").addEventListener("click", () => {
+    document.body.classList.toggle("overview");
+    scaleDeck();
+  });
+  document.getElementById("btn-print").addEventListener("click", () => window.print());
+
+  slides.forEach((s, i) => {
+    s.addEventListener("click", () => {
+      if (document.body.classList.contains("overview")) {
+        document.body.classList.remove("overview");
+        render(i);
+        scaleDeck();
+      }
+    });
+  });
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "ArrowRight" || e.key === " " || e.key === "PageDown") {
+      e.preventDefault();
+      if (!document.body.classList.contains("overview")) render(idx + 1);
+    } else if (e.key === "ArrowLeft" || e.key === "PageUp") {
+      e.preventDefault();
+      if (!document.body.classList.contains("overview")) render(idx - 1);
+    } else if (e.key === "Home") {
+      render(0);
+    } else if (e.key === "End") {
+      render(slides.length - 1);
+    } else if (e.key.toLowerCase() === "n") {
+      notesDrawer.classList.toggle("open");
+    } else if (e.key.toLowerCase() === "g") {
+      document.body.classList.toggle("overview");
+      scaleDeck();
+    } else if (e.key === "Escape" && document.body.classList.contains("overview")) {
+      document.body.classList.remove("overview");
+      scaleDeck();
+    }
+  });
+
+  // Basic touch swipe
+  let touchX = null;
+  document.addEventListener("touchstart", (e) => { touchX = e.touches[0].clientX; }, { passive: true });
+  document.addEventListener("touchend", (e) => {
+    if (touchX === null || document.body.classList.contains("overview")) return;
+    const dx = e.changedTouches[0].clientX - touchX;
+    if (Math.abs(dx) > 45) render(dx < 0 ? idx + 1 : idx - 1);
+    touchX = null;
+  }, { passive: true });
+
+  window.addEventListener("resize", scaleDeck);
+  render(idx);
+  scaleDeck();
+})();
+</script>
+</body>
+</html>
