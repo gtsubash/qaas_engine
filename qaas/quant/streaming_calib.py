@@ -115,6 +115,7 @@ def compute_streaming_percentile_cache(
     percentile: float = 99.9,
     num_bins: int = 2048,
     max_calib_batches: int | None = None,
+    unclipped_substrings: tuple[str, ...] | list[str] | None = None,
     fp32_model: onnx.ModelProto | None = None,
     work_dir: str | Path | None = None,
 ) -> Path:
@@ -191,10 +192,13 @@ def compute_streaming_percentile_cache(
                 del vals
 
         # Pass 2: fixed-bin histograms using pass-1 bounds (constant RAM).
+        # Tensors matching `unclipped_substrings` (e.g., sparse YOLO `cv3` logits or `Softmax`)
+        # skip histogram clipping and retain exact Pass-1 MinMax bounds.
+        unclip_pats = tuple(s for s in (unclipped_substrings or ()) if s)
         hists: dict[str, np.ndarray] = {
             name: np.zeros(num_bins, dtype=np.int64)
             for name in mins
-            if maxs[name] > mins[name]
+            if maxs[name] > mins[name] and not any(pat in name for pat in unclip_pats)
         }
         for feed in sample_batches:
             f = {k: v for k, v in feed.items() if k in sess_inputs}

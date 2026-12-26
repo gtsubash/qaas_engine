@@ -326,10 +326,19 @@ def optimize(
     )
     op_filter = {s.strip() for s in exclude_op_types.split(",") if s.strip()} or None
 
+    streaming_recipes = (
+        tuple(
+            r
+            for r in STREAMING_PERCENTILE_RECIPES
+            if include_a16w8 or r.get("activation_type") != QuantType.QUInt16
+        )
+        if include_streaming_percentile
+        else ()
+    )
     recipes = (
         DEFAULT_PTQ_RECIPES
         + (A16W8_PTQ_RECIPES if include_a16w8 else ())
-        + (STREAMING_PERCENTILE_RECIPES if include_streaming_percentile else ())
+        + streaming_recipes
         + (HISTOGRAM_PTQ_RECIPES if include_histogram_methods else ())
     )
     if include_histogram_methods:

@@ -91,6 +91,17 @@ STREAMING_PERCENTILE_RECIPES: tuple[dict[str, Any], ...] = (
         "streaming_percentile": 99.9,
     },
     {
+        "name": "a8w8_p9999_safe_per_channel_head_fp32",
+        "method": CalibrationMethod.MinMax,
+        "per_channel": True,
+        "exclude_head_tail": True,
+        "activation_type": QuantType.QUInt8,
+        "weight_type": QuantType.QInt8,
+        "streaming_percentile": 99.99,
+        "streaming_num_bins": 4096,
+        "streaming_unclipped_substrings": ("cv3", "Softmax", "/attn/"),
+    },
+    {
         "name": "a16w8_p999_per_channel_head_fp32",
         "method": CalibrationMethod.MinMax,
         "per_channel": True,
@@ -169,22 +180,28 @@ def optimize_qdq_model(
         outliers = detect_weight_bias_outliers(fp32_model_path, fp32_model=loaded_fp32)
         real_names = {n.name for n in loaded_fp32.graph.node if n.name}
 
-        # Precompute shared streaming percentile cache once if any recipe requests it.
-        stream_cache_by_p: dict[float, Path] = {}
-        for recipe in recipes:
+        # Precompute shared streaming percentile caches once per unique config.
+        stream_cache_by_key: dict[tuple[float, int, tuple[str, ...]], Path] = {}
+        for idx, recipe in enumerate(recipes):
             p = recipe.get("streaming_percentile")
-            if p is not None and float(p) not in stream_cache_by_p:
+            if p is not None:
                 p_val = float(p)
-                c_path = tmp_dir / f"stream_p{str(p_val).replace('.', '_')}.cache"
-                compute_streaming_percentile_cache(
-                    fp32_model_path,
-                    batches,
-                    c_path,
-                    percentile=p_val,
-                    fp32_model=loaded_fp32,
-                    work_dir=tmp_dir,
-                )
-                stream_cache_by_p[p_val] = c_path
+                n_bins = int(recipe.get("streaming_num_bins", 2048))
+                unclip = tuple(recipe.get("streaming_unclipped_substrings", ()))
+                s_key = (p_val, n_bins, unclip)
+                if s_key not in stream_cache_by_key:
+                    c_path = tmp_dir / f"stream_p{str(p_val).replace('.', '_')}_{idx}.cache"
+                    compute_streaming_percentile_cache(
+                        fp32_model_path,
+                        batches,
+                        c_path,
+                        percentile=p_val,
+                        num_bins=n_bins,
+                        unclipped_substrings=unclip or None,
+                        fp32_model=loaded_fp32,
+                        work_dir=tmp_dir,
+                    )
+                    stream_cache_by_key[s_key] = c_path
 
         sweep_entries: list[dict[str, Any]] = []
         best_ptq: dict[str, Any] | None = None
@@ -199,15 +216,19 @@ def optimize_qdq_model(
             act_type = recipe.get("activation_type", QuantType.QUInt8)
             wt_type = recipe.get("weight_type", QuantType.QInt8)
             stream_p = recipe.get("streaming_percentile")
+            stream_bins = int(recipe.get("streaming_num_bins", 2048))
+            stream_unclip = tuple(recipe.get("streaming_unclipped_substrings", ()))
             base_excl = head_tail if excl_head else []
 
-            cache_path = (
-                stream_cache_by_p[float(stream_p)]
-                if stream_p is not None
-                else tmp_dir / f"{r_name}.cache"
-            )
+            if stream_p is not None:
+                cache_path = stream_cache_by_key[(float(stream_p), stream_bins, stream_unclip)]
+                calib_label = (
+                    f"streaming_p{stream_p}_safe" if stream_unclip else f"streaming_p{stream_p}"
+                )
+            else:
+                cache_path = tmp_dir / f"{r_name}.cache"
+                calib_label = _method_label(method)
             model_path = tmp_dir / f"{r_name}.onnx"
-            calib_label = f"streaming_p{stream_p}" if stream_p is not None else _method_label(method)
             try:
                 quantize_static(
                     model_input=str(fp32_model_path),

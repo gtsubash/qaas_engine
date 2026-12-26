@@ -49,11 +49,78 @@ class TestAccuracyUpgrades(unittest.TestCase):
             )
             payload = json.loads(out.read_text(encoding="utf-8"))
             self.assertEqual(payload["CLS"], "TensorsData")
+            self.assertEqual(payload["calibration_method"]["CLS"], "CalibrationMethod")
+            self.assertIs(payload["smooth_quant"], False)
             self.assertIn("images", payload["data"])
             self.assertIn("r1", payload["data"])
             hi = payload["data"]["images"]["highest"]["data"][0]
             # Outlier 50.0 must be clipped far below raw max.
             self.assertLess(hi, 10.0)
+
+    def test_streaming_percentile_end_to_end_optimizer_a8w8(self) -> None:
+        rng = np.random.default_rng(3)
+        batches = []
+        for i in range(6):
+            arr = rng.normal(0.0, 0.25, (1, 3, 64, 64)).astype(np.float32)
+            if i == 0:
+                arr[0, 0, 0, 0] = 40.0
+            batches.append({"images": arr})
+        recipes = [
+            {
+                "name": "a8w8_minmax",
+                "method": CalibrationMethod.MinMax,
+                "per_channel": True,
+                "exclude_head_tail": False,
+                "activation_type": QuantType.QUInt8,
+                "weight_type": QuantType.QInt8,
+            },
+            {
+                "name": "a8w8_p999",
+                "method": CalibrationMethod.MinMax,
+                "per_channel": True,
+                "exclude_head_tail": False,
+                "activation_type": QuantType.QUInt8,
+                "weight_type": QuantType.QInt8,
+                "streaming_percentile": 99.9,
+            },
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            res = optimize_qdq_model(
+                MODELS_DIR / "chain_conv.onnx",
+                batches,
+                Path(tmp) / "opt_stream",
+                recipes=recipes,
+                max_probe_batches=3,
+                candidate_pool=2,
+                max_exclude=0,
+            )
+            by_name = {s["name"]: s for s in res["sweep_results"]}
+            self.assertEqual(by_name["a8w8_minmax"]["status"], "ok")
+            self.assertEqual(by_name["a8w8_p999"]["status"], "ok")
+            self.assertEqual(by_name["a8w8_p999"]["method"], "streaming_p99.9")
+
+    def test_streaming_percentile_unclipped_substrings_preserves_minmax(self) -> None:
+        rng = np.random.default_rng(4)
+        batches = []
+        for i in range(8):
+            arr = rng.normal(0.0, 0.2, (1, 3, 64, 64)).astype(np.float32)
+            if i == 0:
+                arr[0, 0, 0, 0] = 50.0
+            batches.append({"images": arr})
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_p = Path(tmp) / "stream_safe.cache"
+            out = compute_streaming_percentile_cache(
+                MODELS_DIR / "chain_conv.onnx",
+                batches,
+                cache_p,
+                percentile=99.5,
+                num_bins=1024,
+                unclipped_substrings=("images",),
+            )
+            payload = json.loads(out.read_text(encoding="utf-8"))
+            # "images" matches unclipped_substrings so outlier 50.0 is preserved exactly.
+            self.assertGreaterEqual(payload["data"]["images"]["highest"]["data"][0], 49.9)
+            self.assertIn("r1", payload["data"])
 
     def test_a16w8_and_patience_optimizer_chain(self) -> None:
         rng = np.random.default_rng(2)

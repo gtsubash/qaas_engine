@@ -7,7 +7,7 @@ Hardware-agnostic **Quantization-as-a-Service (QaaS)** engine for ONNX graph ins
 - **ONNX Graph Analysis (`qaas analyze`):** Inspects IR version, opsets, initializer weight size, input shapes/dynamic axes, top ops, and risky ops (`Einsum`, `GridSample`, `NonMaxSuppression`, `Loop`, `If`, `ScatterND`, `Resize`).
 - **Topology-Safe QDQ Sensitivity Profiling:** Scores intermediate activations in single-pass `float64` (`cosine_drift`, `mse`, `nmse`, `sqnr_db`) on CPU ONNX Runtime (`ORT_DISABLE_ALL`), tracing transparently across `QuantizeLinear`/`DequantizeLinear` with 3-tier matching (`exact` → `dq_trace` → `linear_positional`, blocked on non-linear graphs like `yolo11n.onnx`) and YOLO `head_breakdown` (`box` vs `class` channels).
 - **Fusion-Safe Mixed-Precision Policy:** Defaults to `quant_producer` resolution so fused activations (e.g., `Relu` fused into `Conv`) exclude the compute op instead of breaking fusion, with metric-aware sorting (`--ranking-metric`), `--min-mse`, `--exclude-op-types`, `--prefer-fp32-producer`, and `--exclude-head-tail` (keeps detected post-`Conv` YOLO decode tail nodes in FP32).
-- **Two-Stage QDQ Optimizer (`qaas optimize`):** Sweeps memory-safe `A8W8` (`QUInt8` & symmetric `QInt8`), `A16W8` (`QUInt16`/`QInt8`), and constant-memory streaming `p99.9` recipes (`streaming_calib.py`, with opt-in `--include-histogram-methods` for `Entropy`/`Percentile`), detects weight/bias scale outliers automatically, and runs a block-level greedy loop (`cv3` class head, `attn` blocks, SiLU triplets) with `patience=3` and revert-on-regression.
+- **Two-Stage QDQ Optimizer (`qaas optimize`):** Sweeps memory-safe `A8W8` (`QUInt8` & symmetric `QInt8`), `A16W8` (`QUInt16`/`QInt8`), and constant-memory streaming percentile clipping recipes (`streaming_calib.py`, including `a8w8_p9999_safe` which preserves unclipped `MinMax` bounds on sparse `cv3`/`Softmax`/`/attn/` tails; opt-in `--include-histogram-methods` for `Entropy`/`Percentile`), detects weight/bias scale outliers automatically, and runs a block-level greedy loop (`cv3` class head, `attn` blocks, SiLU triplets) with `patience=3` and revert-on-regression.
 - **Deterministic Calibration & Letterbox Preprocessing:** Builds stratified `(brightness, density)` × COCO category calibration sets with 64-bit dHash deduplication, post-copy `PIL.Image.verify()`, and SHA-256 manifests (`scripts/sample_calib.py`), with optional aspect-preserving `--letterbox` preprocessing (`qaas/quant/calib.py`).
 - **Pure-NumPy COCO Evaluation:** Evaluates held-out COCO `val2017` `mAP50` / `mAP50-95` across multiple ONNX variants (`scripts/eval_coco_map.py`) while strictly excluding calibration `image_id` entries from `--exclude-manifest`.
 - **Thread-Pinned WSL2 Benchmarking & Diff Reports:** Reports `min`/`mean`/`std`/`p50`/`p95`/`p99`/`iqr`, artifact sizes, calibration provenance, diagnostics summary, and end-to-end output drift (`cosine_drift`, `mse`, `nmse`, `sqnr_db`, `[box]`/`[class]`).
@@ -289,6 +289,26 @@ If `calib_imgs/` is empty or missing, `qaas run` logs an explicit warning and fa
 - **`YOLO11n` `v2`** retains **99.51%** of FP32 `mAP50` and **99.17%** of `mAP50-95` at **3.15× smaller size**; `detect_weight_bias_outliers` automatically flagged `/model.10/m/m.0/attn/qkv/conv/Conv` (ratio `5.97e10`).
 - *Portability note:* ORT auto-upgrades opset `17 → 21` for `QUInt16` QDQ nodes—verify 16-bit activation/opset support per target NPU. *(Earlier `200`-image `model_int8.onnx` without head FP32 collapsed to `0.00000 mAP50`.)*
 
+### Pure `A8W8` Clipping Comparison (`a8w8_minmax` vs `a8w8_p999` vs `a8w8_p9999_safe`, `500` held-out COCO `val2017` images)
+
+For NPUs without `A16W8` support (pure `QUInt8/QInt8` per-channel + decode tail FP32, identical model sizes `3.497 MB` / `3.151 MB`):
+
+| Model | Pure `A8W8` Recipe | `mAP50` | `mAP50-95` | `Δ` vs `a8w8_minmax` | Box / Class SQNR | Composite (↓) |
+|---|---|---:|---:|---|---|---:|
+| **`YOLOv8n`** | `a8w8_minmax` PTQ | `0.48835` | `0.34613` | — | `28.85 / 13.19 dB` | `0.046802` |
+| **`YOLOv8n`** | `a8w8_p999` PTQ | `0.46965` | `0.32995` | `-0.01870 / -0.01618` | `30.20 / 6.87 dB` | `0.114179` |
+| **`YOLOv8n`** | `a8w8_p999` + `cv3` FP32 (`4.939 MB`) | `0.48433` | `0.34520` | `-0.00402 / -0.00093` | `30.20 / 10.04 dB` | `0.057688` |
+| **`YOLOv8n`** | `a8w8_p9999` PTQ | `0.49052` | `0.34868` | `+0.00217 / +0.00255` | `32.18 / 10.66 dB` | `0.049673` |
+| **`YOLOv8n`** | **`a8w8_p9999_safe` PTQ** | **`0.49279`** | **`0.35336`** | **`+0.00444 / +0.00723`** | **`32.18 / 12.87 dB`** | **`0.030752`** |
+| **`YOLO11n`** | `a8w8_minmax` PTQ | `0.49439` | `0.34894` | — | `27.79 / 13.92 dB` | `0.033900` |
+| **`YOLO11n`** | `a8w8_p999` PTQ | `0.47305` | `0.32496` | `-0.02134 / -0.02398` | `30.66 / 7.67 dB` | `0.096461` |
+| **`YOLO11n`** | `a8w8_p999` + `cv3` FP32 (`3.416 MB`) | `0.48426` | `0.34066` | `-0.01013 / -0.00828` | `30.76 / 12.78 dB` | `0.042195` |
+| **`YOLO11n`** | `a8w8_p9999` PTQ | `0.49891` | `0.35622` | `+0.00452 / +0.00728` | `28.80 / 13.56 dB` | `0.029509` |
+| **`YOLO11n`** | **`a8w8_p9999_safe` PTQ** | **`0.50311`** | **`0.35781`** | **`+0.00872 / +0.00887`** | **`28.83 / 16.21 dB`** | **`0.025034`** |
+
+- **Why naive `p99.9` hurts pure `A8W8`:** `<0.05%` of YOLO `cv3.*.2/Conv_output_0` classification logits are positive (`>0.0`), so `p99.9` clamps their upper bound from `+2.17…+3.73` down to `0.0` (and clips `YOLO11n` `attn/Softmax` `[0, 0.864] → [0, 0.116]`), degrading `mAP50` by `1.9–2.1 pts` despite improving Box SQNR (`+1.4` to `+2.9 dB`).
+- **Fix (`a8w8_p9999_safe`):** Gentler `p99.99` (`4096` bins) with `unclipped_substrings=("cv3", "Softmax", "/attn/")` improves pure `A8W8` over `MinMax` by **`+0.44` to `+0.87 pts mAP50`** and **`+0.72` to `+0.89 pts mAP50-95`** (cutting the `mAP50-95` drop by `12.6%–17.5%`) with zero extra FP32 layers.
+
 ---
 
 ## Hailo DFC Worker Isolation
@@ -315,17 +335,16 @@ Hailo Dataflow Compiler (DFC) dependencies live in a separate Python environment
 ./scripts/agy_sensitivity.sh verify
 ```
 
-Current suite status: **40 passed in 5.79s**.
+Current suite status: **42 passed**.
 
 ---
 
 ## Next Steps
 
-1. **Re-run streaming `p99.9` recipes:** Compare `a8w8_p999` vs `a8w8_minmax` (now that `streaming_calib.py` includes ORT `calibration_method`/`smooth_quant` headers) for NPUs requiring pure `A8W8`.
-2. **Prepare multi-hardware exports:** Generate `simplify=True` folded `yolov8n.onnx` and optional split-head (6-output) variants for Hailo, TI TIDL, Qualcomm QNN, and NVIDIA TensorRT (confirming opset 21 / `QUInt16` support per target).
-3. **Scale held-out COCO `val2017` evaluation:** Evaluate `1,000+` (or all `4,936` non-calibration) `val2017` images before cross-vendor handoff.
-4. **Run Hailo worker in `hailo_venv`:** Install Hailo DFC inside `~/hailo_ws/hailo_venv` and run [scripts/hailo_compile_worker.py](scripts/hailo_compile_worker.py) against `models/yolov8n.onnx` and `models/yolo11n.onnx`.
-5. **Add run comparison helper:** Add `qaas compare <run_a> <run_b>` to diff `report.json`, `sweep_results.json`, and `eval_map.json`.
+1. **Prepare multi-hardware exports:** Generate `simplify=True` folded `yolov8n.onnx` and optional split-head (6-output) variants for Hailo, TI TIDL, Qualcomm QNN, and NVIDIA TensorRT (confirming opset 21 / `QUInt16` support per target; use `a8w8_p9999_safe` where only pure `A8W8` is supported).
+2. **Scale held-out COCO `val2017` evaluation:** Evaluate `1,000+` (or all `4,936` non-calibration) `val2017` images before cross-vendor handoff.
+3. **Run Hailo worker in `hailo_venv`:** Install Hailo DFC inside `~/hailo_ws/hailo_venv` and run [scripts/hailo_compile_worker.py](scripts/hailo_compile_worker.py) against `models/yolov8n.onnx` and `models/yolo11n.onnx`.
+4. **Add run comparison helper:** Add `qaas compare <run_a> <run_b>` to diff `report.json`, `sweep_results.json`, and `eval_map.json`.
 
 ---
 

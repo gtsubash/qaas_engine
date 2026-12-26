@@ -204,6 +204,7 @@ Analyzing `runs/yolov8n_opt` and `runs/yolo11n_opt` revealed that the **`class` 
 | **`YOLO11n`** | **`v2`** (`a16w8` + `attn` FP32) | **`0.56995`** | **`0.41608`** | **`-0.00278 / -0.00350`** | **`3.257`** | **`40.3 / 21.7 dB`** |
 
 - *Portability note:* ORT auto-upgrades opset `17 → 21` for `QUInt16` QDQ nodes—verify 16-bit activation/opset support per target NPU.
+- *Pure `A8W8` clipping finding (`500` held-out COCO `val2017` images):* Global `a8w8_p999` degraded `mAP50` vs `a8w8_minmax` (`YOLOv8n`: `0.48835 → 0.46965`, `YOLO11n`: `0.49439 → 0.47305`) by clamping sparse positive `cv3.*.2` logits to `0.0` and clipping `YOLO11n` `attn/Softmax` (`0.864 → 0.116`). Switching to `a8w8_p9999_safe` (`p99.99`, `4096` bins, unclipped `cv3`/`Softmax`/`/attn/`) improved pure `A8W8` over `MinMax` with zero extra FP32 layers: **`YOLOv8n` `0.49279 / 0.35336`** (`+0.00444 / +0.00723`) and **`YOLO11n` `0.50311 / 0.35781`** (`+0.00872 / +0.00887`).
 
 ---
 
@@ -211,8 +212,7 @@ Analyzing `runs/yolov8n_opt` and `runs/yolo11n_opt` revealed that the **`class` 
 
 | Priority | Action | Concrete Target |
 |---|---|---|
-| **P0** | Re-run streaming `p99.9` recipes | Compare `a8w8_p999` vs `a8w8_minmax` (after `streaming_calib.py` header fix) for pure `A8W8` NPUs |
-| **P1** | Multi-hardware export variants | Produce `simplify=True` folded `yolov8n.onnx` and optional split-head (6-output) variants for Hailo DFC, TI TIDL, Qualcomm QNN, and NVIDIA TensorRT |
+| **P1** | Multi-hardware export variants | Produce `simplify=True` folded `yolov8n.onnx` and optional split-head (6-output) variants for Hailo DFC, TI TIDL, Qualcomm QNN, and NVIDIA TensorRT (using `a8w8_p9999_safe` on pure-`A8W8` NPUs) |
 | **P1** | Scale held-out COCO `val2017` evaluation | Run `scripts/eval_coco_map.py` across `1,000+` (or all `4,936` non-calibration) `val2017` images for tight vendor baselines |
 | **P2** | Populate `hailo_venv` & run worker end-to-end | Install Hailo DFC inside `~/hailo_ws/hailo_venv` and run [hailo_compile_worker.py](../../scripts/hailo_compile_worker.py) against `models/yolov8n.onnx` and `models/yolo11n.onnx` |
 | **P2** | Run comparison helper | Add `qaas compare <run_a> <run_b>` to diff `report.json`, `sweep_results.json`, and `eval_map.json` artifacts |
